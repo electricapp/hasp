@@ -1,49 +1,31 @@
 use std::path::Path;
 use yaml_rust2::Yaml;
+use yaml_rust2::yaml::Hash;
 
+use super::context::Unit;
 use super::{
-    AuditFinding, Check, Severity, key_jobs, key_permissions, key_persist_credentials, key_secrets,
-    key_steps, key_uses, key_with,
+    AuditFinding, Check, Severity, key_permissions, key_persist_credentials, key_secrets, key_uses,
+    key_with,
 };
 
 // ─── Permissions audit ───────────────────────────────────────────────────────
 
 pub(super) fn check_permissions(
-    file: &Path,
-    doc: &Yaml,
+    unit: &Unit<'_>,
     findings: &mut Vec<AuditFinding>,
     level: crate::policy::CheckLevel,
 ) {
-    let Some(map) = doc.as_hash() else {
-        return;
-    };
+    let file = unit.file;
+    let top = unit.map.get(key_permissions());
+    let has_top = check_permissions_value(file, top, "top-level", findings, level);
+    check_top_level_scopes(file, top, findings, level);
 
-    let has_top = check_permissions_value(
-        file,
-        map.get(key_permissions()),
-        "top-level",
-        findings,
-        level,
-    );
-
-    let mut saw_job = false;
+    let saw_job = !unit.groups.is_empty();
     let mut missing_job_permissions = false;
-    if let Some(Yaml::Hash(jobs)) = map.get(key_jobs()) {
-        for (job_name, job_value) in jobs {
-            if let Some(job_map) = job_value.as_hash() {
-                saw_job = true;
-                let label = job_name.as_str().unwrap_or("unknown");
-                let has_job_permissions = check_permissions_value(
-                    file,
-                    job_map.get(key_permissions()),
-                    &format!("jobs.{label}"),
-                    findings,
-                    level,
-                );
-                if !has_job_permissions {
-                    missing_job_permissions = true;
-                }
-            }
+    for job in &unit.groups {
+        let value = job.map.get(key_permissions());
+        if !check_permissions_value(file, value, &job.label, findings, level) {
+            missing_job_permissions = true;
         }
     }
 
@@ -65,14 +47,53 @@ pub(super) fn check_permissions(
     }
 }
 
-pub(super) fn check_permissions_value(
+/// Scopes that are fine for the job that needs them but should not be handed to
+/// every job in the file.
+fn check_top_level_scopes(
+    file: &Path,
+    value: Option<&Yaml>,
+    findings: &mut Vec<AuditFinding>,
+    level: crate::policy::CheckLevel,
+) {
+    let Some(scopes) = value.and_then(Yaml::as_hash) else {
+        return;
+    };
+    for scope in [
+        "attestations",
+        "checks",
+        "issues",
+        "pages",
+        "pull-requests",
+        "statuses",
+    ] {
+        let granted = scopes.get(&Yaml::String(scope.to_string()));
+        if granted.and_then(Yaml::as_str) == Some("write") {
+            findings.push(AuditFinding {
+                check: Check::Permissions,
+                target: None,
+                file: file.to_path_buf(),
+                severity: Severity::Medium,
+                title: format!("top-level: {scope}: write"),
+                detail: format!(
+                    "`{scope}: write` at the top level gives every job in the workflow \
+                     that access. Move it to the `permissions:` of the job that needs it."
+                ),
+                is_warning: level.is_warn(),
+            });
+        }
+    }
+}
+
+/// Report broad grants. Returns whether there is an explicit value at all; an
+/// empty `permissions:` key is not one.
+fn check_permissions_value(
     file: &Path,
     value: Option<&Yaml>,
     context: &str,
     findings: &mut Vec<AuditFinding>,
     level: crate::policy::CheckLevel,
 ) -> bool {
-    let Some(val) = value else {
+    let Some(val) = value.filter(|value| !value.is_null()) else {
         return false;
     };
 
@@ -149,33 +170,17 @@ pub(super) fn check_permissions_value(
 // ─── secrets: inherit detection ──────────────────────────────────────────────
 
 pub(super) fn check_secrets_inherit(
-    file: &Path,
-    doc: &Yaml,
+    unit: &Unit<'_>,
     findings: &mut Vec<AuditFinding>,
     level: crate::policy::CheckLevel,
 ) {
-    let Some(jobs) = doc
-        .as_hash()
-        .and_then(|m| m.get(key_jobs()))
-        .and_then(|j| j.as_hash())
-    else {
-        return;
-    };
-
-    for (job_name, job_value) in jobs {
-        let Some(job_map) = job_value.as_hash() else {
-            continue;
-        };
-        let Some(secrets_val) = job_map.get(key_secrets()) else {
-            continue;
-        };
-
-        if secrets_val.as_str() == Some("inherit") {
-            let job_label = job_name.as_str().unwrap_or("<unnamed job>");
+    for job in &unit.groups {
+        if job.map.get(key_secrets()).and_then(Yaml::as_str) == Some("inherit") {
+            let job_label = job.id;
             findings.push(AuditFinding {
                 check: Check::SecretsInherit,
                 target: None,
-                file: file.to_path_buf(),
+                file: unit.file.to_path_buf(),
                 severity: Severity::High,
                 title: format!(
                     "Reusable workflow call uses `secrets: inherit` in job `{job_label}`"
@@ -195,66 +200,37 @@ pub(super) fn check_secrets_inherit(
 
 pub(super) fn check_checkout_persist_credentials(
     file: &Path,
-    doc: &Yaml,
+    step: &Hash,
     findings: &mut Vec<AuditFinding>,
     level: crate::policy::CheckLevel,
 ) {
-    let Some(jobs) = doc
-        .as_hash()
-        .and_then(|m| m.get(key_jobs()))
-        .and_then(|j| j.as_hash())
-    else {
+    let Some(uses) = step.get(key_uses()).and_then(Yaml::as_str) else {
         return;
     };
-
-    for (_job_name, job_value) in jobs {
-        let Some(steps) = job_value
-            .as_hash()
-            .and_then(|m| m.get(key_steps()))
-            .and_then(|s| s.as_vec())
-        else {
-            continue;
-        };
-
-        for step in steps {
-            let Some(step_map) = step.as_hash() else {
-                continue;
-            };
-            let Some(uses_str) = step_map.get(key_uses()).and_then(|u| u.as_str()) else {
-                continue;
-            };
-
-            // Only check actions/checkout (case-insensitive; boundary-matched).
-            if !super::is_checkout_action(uses_str) {
-                continue;
-            }
-
-            let persist = step_map
-                .get(key_with())
-                .and_then(|w| w.as_hash())
-                .and_then(|m| m.get(key_persist_credentials()));
-
-            let is_disabled =
-                persist.is_some_and(|v| v.as_bool() == Some(false) || v.as_str() == Some("false"));
-
-            if !is_disabled {
-                findings.push(AuditFinding {
-                    check: Check::PersistCredentials,
-                    target: Some("actions/checkout".to_string()),
-                    file: file.to_path_buf(),
-                    severity: Severity::Medium,
-                    title: "actions/checkout persists credentials on disk".to_string(),
-                    detail: format!(
-                        "`{uses_str}` does not set `persist-credentials: false`. The \
-                         GITHUB_TOKEN is written to `.git/config` and remains accessible to \
-                         all subsequent steps. Set `persist-credentials: false` to remove it \
-                         after checkout."
-                    ),
-                    is_warning: level.is_warn(),
-                });
-            }
-        }
+    if !super::is_checkout_action(uses) {
+        return;
     }
+    let persist = step
+        .get(key_with())
+        .and_then(Yaml::as_hash)
+        .and_then(|with| with.get(key_persist_credentials()));
+    if persist.is_some_and(|v| v.as_bool() == Some(false) || v.as_str() == Some("false")) {
+        return;
+    }
+    findings.push(AuditFinding {
+        check: Check::PersistCredentials,
+        target: Some("actions/checkout".to_string()),
+        file: file.to_path_buf(),
+        severity: Severity::Medium,
+        title: "actions/checkout persists credentials on disk".to_string(),
+        detail: format!(
+            "`{uses}` does not set `persist-credentials: false`. The \
+             GITHUB_TOKEN is written to `.git/config` and remains accessible to \
+             all subsequent steps. Set `persist-credentials: false` to remove it \
+             after checkout."
+        ),
+        is_warning: level.is_warn(),
+    });
 }
 
 #[cfg(test)]
@@ -386,5 +362,33 @@ jobs:
 ",
         );
         assert!(!findings.iter().any(|f| f.title.contains("persist")));
+    }
+
+    #[test]
+    fn scopes_a_job_may_need_are_only_reported_at_the_top_level() {
+        for scope in [
+            "attestations",
+            "checks",
+            "issues",
+            "pages",
+            "pull-requests",
+            "statuses",
+        ] {
+            let grant = format!("permissions: {{{scope}: write}}");
+            let top = run_audit(&format!("on: push\n{grant}\njobs: {{a: {{steps: []}}}}\n"));
+            assert_eq!(top.len(), 1, "{scope}: {top:?}");
+            assert_eq!(top[0].severity, Severity::Medium, "{scope}");
+            let job = run_audit(&format!(
+                "on: push\npermissions: {{}}\njobs:\n  a:\n    {grant}\n    steps: []\n"
+            ));
+            assert_eq!(job, Vec::new(), "{scope}");
+        }
+    }
+
+    #[test]
+    fn an_empty_permissions_key_counts_as_missing() {
+        let findings = run_audit("on: push\npermissions:\njobs: {a: {steps: []}}\n");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].title.contains("Missing top-level permissions"));
     }
 }

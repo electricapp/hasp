@@ -71,6 +71,16 @@ pub(crate) struct RemoteUses<'a> {
     pub(crate) git_ref: &'a str,
 }
 
+impl RemoteUses<'_> {
+    /// True for any path within `owner/repo`, given in lowercase. GitHub
+    /// ignores case in both.
+    pub(crate) fn is_repo(&self, name: &str) -> bool {
+        name.split_once('/').is_some_and(|(owner, repo)| {
+            self.owner.eq_ignore_ascii_case(owner) && self.repo.eq_ignore_ascii_case(repo)
+        })
+    }
+}
+
 /// Read a `uses:` value the way the Actions runner does: `/` and `\\` both
 /// separate path segments and empty segments are dropped, so `owner//repo@ref`
 /// runs `owner/repo`. The one parser for every check, so a spelling cannot be

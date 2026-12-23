@@ -4,3 +4,6 @@ github.event.pull_request.head.label
 github.event.workflow_run.head_sha
 github.event.workflow_run.head_branch
 github.event.workflow_run.head_commit
+github.event.pull_request.merge_commit_sha
+github.event.workflow_run.pull_requests
+github.head_ref

@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use yaml_rust2::Yaml;
 
+use super::context::Unit;
+use super::expr::{Segment, rendered_values};
 use super::{
-    AuditFinding, Check, Severity, TrustLists, find_expressions, key_env, key_jobs, key_name,
-    key_steps, key_uses, key_with, popular_actions,
+    AuditFinding, Check, Severity, TrustLists, find_expressions, key_env, key_uses, key_with,
+    popular_actions, step_name,
 };
+use crate::scanner::{UsesRef, parse_uses};
 
 // ─── Untrusted sources ───────────────────────────────────────────────────────
 
@@ -51,7 +53,7 @@ pub(super) fn check_typosquatting(
     let popular_list = popular_actions();
 
     // Pre-allocate Levenshtein row buffers, reused across all comparisons
-    let max_popular_len = popular_list.iter().map(|s| s.len()).max().unwrap_or(0);
+    let max_popular_len = popular_list.iter().map(String::len).max().unwrap_or(0);
     let mut prev_buf = vec![0_usize; max_popular_len + 1];
     let mut curr_buf = vec![0_usize; max_popular_len + 1];
 
@@ -65,7 +67,7 @@ pub(super) fn check_typosquatting(
 
         let mut best_match: Option<(Severity, &str)> = None;
 
-        for popular in popular_list.iter().copied() {
+        for popular in popular_list.iter().map(String::as_str) {
             if popular == candidate {
                 best_match = None;
                 break;
@@ -113,119 +115,106 @@ pub(super) fn check_typosquatting(
 
 // ─── Secret exposure ─────────────────────────────────────────────────────────
 
-#[derive(Debug)]
-pub(super) struct ExternalActionUse {
-    pub(super) owner: String,
-    pub(super) repo: String,
-    pub(super) path: Option<String>,
-    pub(super) original: String,
-}
+/// Names and sources listed in one finding; the rest are only counted, so a
+/// file with thousands of secrets cannot produce an unreadable report.
+const MAX_LISTED: usize = 20;
+
+/// Stands for every secret at once, as in `toJSON(secrets)` or `secrets[...]`
+/// with a name that is only known at run time.
+const ALL_SECRETS: &str = "all secrets";
+
+/// Credential name to the places it is passed in.
+type Credentials = BTreeMap<String, BTreeSet<String>>;
 
 pub(super) fn check_secret_exposure(
-    file: &Path,
-    doc: &Yaml,
+    unit: &Unit<'_>,
     findings: &mut Vec<AuditFinding>,
     level: crate::policy::CheckLevel,
     trust: &TrustLists,
 ) {
-    let Some(workflow_map) = doc.as_hash() else {
-        return;
+    let is_high_impact = |credentials: &Credentials| {
+        credentials
+            .keys()
+            .any(|name| name == ALL_SECRETS || trust.is_high_impact_secret(name))
     };
-    let Some(jobs) = workflow_map.get(key_jobs()).and_then(|jobs| jobs.as_hash()) else {
-        return;
-    };
+    let mut workflow = Credentials::new();
+    collect_credentials(unit.map.get(key_env()), "workflow env", &mut workflow);
+    let workflow_high_impact = is_high_impact(&workflow);
 
-    let mut workflow_secrets = BTreeMap::new();
-    collect_named_credentials(
-        workflow_map.get(key_env()),
-        "workflow env",
-        &mut workflow_secrets,
-    );
-
-    for (job_name, job_value) in jobs {
-        let Some(job_map) = job_value.as_hash() else {
-            continue;
-        };
-        let job_label = job_name.as_str().unwrap_or("unknown");
-        let mut job_secrets = workflow_secrets.clone();
-        collect_named_credentials(
-            job_map.get(key_env()),
-            &format!("jobs.{job_label}.env"),
-            &mut job_secrets,
+    for job in &unit.groups {
+        let label = &job.label;
+        let mut inherited = Credentials::new();
+        collect_credentials(
+            job.map.get(key_env()),
+            &format!("{label}.env"),
+            &mut inherited,
         );
+        let inherits_high_impact = workflow_high_impact || is_high_impact(&inherited);
+        let is_inherited =
+            |name: &String| inherited.contains_key(name) || workflow.contains_key(name);
+        let inherited_count = workflow.len()
+            + inherited
+                .keys()
+                .filter(|name| !workflow.contains_key(*name))
+                .count();
 
-        let Some(steps) = job_map.get(key_steps()).and_then(|steps| steps.as_vec()) else {
-            continue;
-        };
-
-        for (step_index, step) in steps.iter().enumerate() {
-            let Some(step_map) = step.as_hash() else {
+        for (index, step) in job.steps() {
+            let Some(uses) = step.get(key_uses()).and_then(Yaml::as_str) else {
                 continue;
             };
-            let Some(uses) = step_map.get(key_uses()).and_then(|uses| uses.as_str()) else {
+            let Some(action) = parse_external_action_use(uses, trust) else {
                 continue;
             };
-            let Some(action) = parse_external_action_use(uses) else {
-                continue;
-            };
-
-            let step_name = step_map
-                .get(key_name())
-                .and_then(|name| name.as_str())
-                .unwrap_or("<unnamed step>");
-
-            let mut visible_secrets = job_secrets.clone();
-            collect_named_credentials(
-                step_map.get(key_env()),
-                &format!("jobs.{job_label}.steps[{step_index}].env"),
-                &mut visible_secrets,
-            );
-            collect_named_credentials(
-                step_map.get(key_with()),
-                &format!("jobs.{job_label}.steps[{step_index}].with"),
-                &mut visible_secrets,
-            );
-
-            if visible_secrets.is_empty() {
+            let mut own = Credentials::new();
+            for (key, name) in [(key_env(), "env"), (key_with(), "with")] {
+                let source = format!("{label}.steps[{index}].{name}");
+                collect_credentials(step.get(key), &source, &mut own);
+            }
+            let count = inherited_count + own.keys().filter(|name| !is_inherited(name)).count();
+            if count == 0 {
                 continue;
             }
 
-            let secret_names: Vec<String> = visible_secrets.keys().cloned().collect();
-            let sources: Vec<String> = visible_secrets
-                .values()
-                .flat_map(|locations| locations.iter().cloned())
-                .collect();
-            let severity = classify_secret_exposure(&action, &secret_names, trust);
+            let severity =
+                classify_secret_exposure(&action, inherits_high_impact || is_high_impact(&own));
             let title = match severity {
                 Severity::Critical => {
-                    format!(
-                        "High-risk secret exposure to external action `{}`",
-                        action.original
-                    )
+                    format!("High-risk secret exposure to external action `{uses}`")
                 }
-                Severity::High => {
-                    format!("Secrets visible to untrusted action `{}`", action.original)
+                Severity::High => format!("Secrets visible to untrusted action `{uses}`"),
+                Severity::Medium => format!("Secrets visible to external action `{uses}`"),
+            };
+            let mut names = BTreeSet::new();
+            let mut sources = BTreeSet::new();
+            for (name, places) in own.iter().chain(&inherited).chain(&workflow) {
+                if names.len() == MAX_LISTED && !names.contains(name.as_str()) {
+                    break;
                 }
-                Severity::Medium => {
-                    format!("Secrets visible to external action `{}`", action.original)
-                }
+                names.insert(name.as_str());
+                let room = MAX_LISTED.saturating_sub(sources.len());
+                sources.extend(places.iter().map(String::as_str).take(room));
+            }
+            let more = if count > names.len() {
+                format!(" and {} more", count - names.len())
+            } else {
+                String::new()
             };
 
             findings.push(AuditFinding {
                 check: Check::SecretExposure,
-                target: Some(format!("{}/{}", action.owner, action.repo)),
-                file: file.to_path_buf(),
+                target: action.name,
+                file: unit.file.to_path_buf(),
                 severity,
                 title,
                 detail: format!(
-                    "Step \"{step_name}\" exposes credential(s) {} to `{}` via {}. \
+                    "Step \"{}\" exposes credential(s) {}{more} to `{uses}` via {}. \
                      That action inherits these values for its full execution lifetime, \
                      including any pre/post hooks or internal composite steps. Move secrets \
                      to the narrowest possible step, prefer trusted publishers, and avoid \
                      passing high-impact publish or deploy credentials to third-party actions.",
-                    secret_names.join(", "),
-                    action.original,
-                    sources.join(", ")
+                    step_name(step),
+                    join(&names),
+                    join(&sources),
                 ),
                 is_warning: level.is_warn(),
             });
@@ -233,137 +222,91 @@ pub(super) fn check_secret_exposure(
     }
 }
 
-pub(super) fn classify_secret_exposure(
-    action: &ExternalActionUse,
-    secret_names: &[String],
-    trust: &TrustLists,
-) -> Severity {
-    let trusted_owner = trust.is_trusted_owner(&action.owner);
-    let high_impact_secret = secret_names
-        .iter()
-        .any(|name| trust.is_high_impact_secret(name));
-    let privileged_action =
-        trust.is_privileged_action(&action.owner, &action.repo, action.path.as_deref());
+fn join(items: &BTreeSet<&str>) -> String {
+    items.iter().copied().collect::<Vec<_>>().join(", ")
+}
 
-    if !trusted_owner && (privileged_action || high_impact_secret) {
-        Severity::Critical
-    } else if !trusted_owner {
-        Severity::High
-    } else {
+/// Code from outside this repository that a step runs.
+struct ExternalAction {
+    /// `owner/repo`, or `None` for a container image.
+    name: Option<String>,
+    trusted: bool,
+    privileged: bool,
+}
+
+const fn classify_secret_exposure(action: &ExternalAction, high_impact_secret: bool) -> Severity {
+    if action.trusted {
         Severity::Medium
+    } else if action.privileged || high_impact_secret {
+        Severity::Critical
+    } else {
+        Severity::High
     }
 }
 
-pub(super) fn collect_named_credentials(
-    value: Option<&Yaml>,
-    source_prefix: &str,
-    out: &mut BTreeMap<String, BTreeSet<String>>,
-) {
-    let Some(map) = value.and_then(|value| value.as_hash()) else {
-        return;
-    };
-
-    for (key, value) in map {
-        let field = key.as_str().unwrap_or("unknown");
-        collect_credentials_from_value(value, &format!("{source_prefix}.{field}"), out);
-    }
-}
-
-pub(super) fn collect_credentials_from_value(
-    value: &Yaml,
-    source: &str,
-    out: &mut BTreeMap<String, BTreeSet<String>>,
-) {
-    #[allow(clippy::wildcard_enum_match_arm)] // Yaml has many non-map/array/string variants
+/// Find the credentials in the values of an `env:` or `with:` mapping.
+fn collect_credentials(value: Option<&Yaml>, source: &str, out: &mut Credentials) {
     match value {
-        Yaml::String(text) => {
-            for secret in extract_credential_names(text) {
-                out.entry(secret).or_default().insert(source.to_string());
+        Some(Yaml::String(text)) => {
+            for name in extract_credential_names(text) {
+                out.entry(name).or_default().insert(source.to_string());
             }
         }
-        Yaml::Array(items) => {
+        Some(Yaml::Array(items)) => {
             for item in items {
-                collect_credentials_from_value(item, source, out);
+                collect_credentials(Some(item), source, out);
             }
         }
-        Yaml::Hash(map) => {
+        Some(Yaml::Hash(map)) => {
             for (key, nested) in map {
                 let field = key.as_str().unwrap_or("unknown");
-                collect_credentials_from_value(nested, &format!("{source}.{field}"), out);
+                collect_credentials(Some(nested), &format!("{source}.{field}"), out);
             }
         }
         _ => {}
     }
 }
 
-pub(super) fn extract_credential_names(text: &str) -> BTreeSet<String> {
+fn extract_credential_names(text: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    for expr in find_expressions(text) {
-        let trimmed = expr.trim();
-        if let Some(secret) = extract_context_name(trimmed, "secrets") {
-            names.insert(secret);
-        }
-        // Normalize so `github['token']` / `GITHUB.TOKEN` are caught too.
-        if super::normalize_expr(trimmed).contains("github.token") {
-            names.insert("GITHUB_TOKEN".to_string());
+    for value in find_expressions(text).into_iter().flat_map(rendered_values) {
+        match value.path.as_slice() {
+            [Segment::Name(root), Segment::Name(name), ..]
+                if root.eq_ignore_ascii_case("secrets") =>
+            {
+                names.insert(name.clone());
+            }
+            [Segment::Name(root), ..] if root.eq_ignore_ascii_case("secrets") => {
+                names.insert(ALL_SECRETS.to_string());
+            }
+            _ if value.reaches("github.token") => {
+                names.insert("GITHUB_TOKEN".to_string());
+            }
+            _ => {}
         }
     }
     names
 }
 
-pub(super) fn extract_context_name(expr: &str, context: &str) -> Option<String> {
-    // Match the context anchor case-insensitively (GitHub contexts are
-    // case-insensitive, so `SECRETS.X` is equivalent to `secrets.X`).
-    // ASCII-lowercasing preserves byte offsets, so we can still slice the
-    // ORIGINAL `expr` to preserve the referenced name's own casing.
-    let lower = expr.to_ascii_lowercase();
-    let dotted = format!("{context}.");
-    if let Some(start) = lower.find(&dotted) {
-        let name = &expr[start + dotted.len()..];
-        let end = name
-            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .unwrap_or(name.len());
-        let name = &name[..end];
-        if !name.is_empty() {
-            return Some(name.to_string());
-        }
+fn parse_external_action_use(uses: &str, trust: &TrustLists) -> Option<ExternalAction> {
+    match parse_uses(uses) {
+        UsesRef::Remote(action) => Some(ExternalAction {
+            name: Some(format!("{}/{}", action.owner, action.repo)),
+            trusted: trust.is_trusted_owner(action.owner),
+            privileged: trust.is_privileged_action(
+                action.owner,
+                action.repo,
+                action.path.as_deref(),
+            ),
+        }),
+        // No publisher to trust. An unrecognized value may still run.
+        UsesRef::Docker(_) | UsesRef::Unrecognized(_) => Some(ExternalAction {
+            name: None,
+            trusted: false,
+            privileged: false,
+        }),
+        UsesRef::Local(_) => None,
     }
-
-    for opener in [format!("{context}['"), format!("{context}[\"")] {
-        if let Some(start) = lower.find(&opener) {
-            let rest = &expr[start + opener.len()..];
-            let terminator = if opener.ends_with('\'') { '\'' } else { '"' };
-            let end = rest.find(terminator)?;
-            let name = &rest[..end];
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
-        }
-    }
-
-    None
-}
-
-pub(super) fn parse_external_action_use(uses: &str) -> Option<ExternalActionUse> {
-    if uses.starts_with("docker://") || uses.starts_with("./") || uses.starts_with("../") {
-        return None;
-    }
-
-    let at = uses.find('@')?;
-    let repo_part = &uses[..at];
-    let mut segments = repo_part.splitn(3, '/');
-    let owner = segments.next()?.trim();
-    let repo = segments.next()?.trim();
-    if owner.is_empty() || repo.is_empty() {
-        return None;
-    }
-
-    Some(ExternalActionUse {
-        owner: owner.to_string(),
-        repo: repo.to_string(),
-        path: segments.next().map(str::trim).map(str::to_string),
-        original: uses.to_string(),
-    })
 }
 
 pub(super) fn bounded_levenshtein(
@@ -412,9 +355,9 @@ pub(super) fn bounded_levenshtein(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests_common::{action_ref, run_audit};
-    use super::super::{Severity, run};
-    use super::extract_credential_names;
+    use super::super::tests_common::{action_ref, check_step, run_audit};
+    use super::super::{Check, Severity, run};
+    use super::{ALL_SECRETS, extract_credential_names};
 
     #[test]
     fn flags_high_confidence_typosquatting() {
@@ -485,5 +428,81 @@ jobs:
         assert!(names.contains("PYPI_TOKEN"));
         assert!(names.contains("AWS_ROLE"));
         assert!(names.contains("GITHUB_TOKEN"));
+    }
+
+    #[test]
+    fn popular_actions_are_not_typosquats_of_themselves() {
+        let refs = [action_ref("JamesIves", "github-pages-deploy-action")];
+        let findings = run(
+            &[],
+            &refs,
+            &[],
+            &crate::policy::CheckConfig::default(),
+            &super::super::TrustLists::builtin(),
+        );
+        assert!(findings.iter().all(|f| f.check != Check::Typosquatting));
+    }
+
+    #[test]
+    fn extracts_every_secret_an_expression_can_pass_on() {
+        let names = |text: &str| {
+            extract_credential_names(text)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        for (text, expected) in [
+            (
+                "${{ secrets.A || secrets.NPM_TOKEN }}",
+                &["A", "NPM_TOKEN"][..],
+            ),
+            ("${{ toJSON(secrets) }}", &[ALL_SECRETS]),
+            ("${{ secrets[matrix.name] }}", &[ALL_SECRETS]),
+            ("${{ SECRETS [ 'A' ] }}", &["A"]),
+            ("${{ toJSON(github) }}", &["GITHUB_TOKEN"]),
+            ("${{ secrets.A != '' }}", &[]),
+            ("${{ needs.secrets.outputs.x }}", &[]),
+        ] {
+            assert_eq!(names(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn severity_of_secret_exposure() {
+        for (uses, value, expected) in [
+            ("evil/x@v1", "toJSON(secrets)", Severity::Critical),
+            (
+                "evil/x@v1",
+                "secrets.A || secrets.NPM_TOKEN",
+                Severity::Critical,
+            ),
+            ("docker://evil/x:1", "secrets.NPM_TOKEN", Severity::Critical),
+            ("docker://evil/x:1", "secrets.A", Severity::High),
+            ("pozil/auto-assign-issue@v1", "secrets.A", Severity::High),
+            ("evil/x@v1", "secrets.DISPATCH_ID", Severity::High),
+            ("actions/x@v1", "secrets.NPM_TOKEN", Severity::Medium),
+        ] {
+            let step = format!("      - uses: {uses}\n        with: {{a: '${{{{ {value} }}}}'}}");
+            let findings = check_step(Check::SecretExposure, "push", &step);
+            assert_eq!(findings.len(), 1, "{uses} {value}");
+            assert_eq!(findings[0].severity, expected, "{uses} {value}");
+        }
+    }
+
+    #[test]
+    fn long_lists_of_secrets_are_counted_not_listed() {
+        let env: Vec<String> = (0..500)
+            .map(|n| format!("      A{n:03}: ${{{{ secrets.A{n:03} }}}}"))
+            .collect();
+        let env = env.join("\n");
+        let findings = run_audit(&format!(
+            "on: push\npermissions: {{}}\njobs:\n  a:\n    env:\n{env}\n    steps:\n      - uses: evil/x@v1\n        env: {{OWN: '${{{{ secrets.OWN }}}}'}}\n"
+        ));
+        assert_eq!(findings.len(), 1);
+        let detail = &findings[0].detail;
+        assert!(
+            detail.contains("OWN") && detail.contains("and 481 more"),
+            "{detail}"
+        );
+        assert!(detail.len() < 3000, "{}", detail.len());
     }
 }
