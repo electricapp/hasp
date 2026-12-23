@@ -613,7 +613,7 @@ fn collect_online_signals_with_api<A: crate::github::Api>(
             && c.exists
         {
             signals.signed = Some(c.signed);
-            if let Some(date) = c.authored_date.as_deref()
+            if let Some(date) = c.commit_date.as_deref()
                 && let Some(commit_secs) = parse_iso8601_utc(date)
                 && now > 0
             {
@@ -930,13 +930,20 @@ mod tests {
     }
 
     impl crate::github::Api for MockApi {
-        fn verify_commit(
+        fn get_commit_signals(
             &self,
             _owner: &str,
             _repo: &str,
             sha: &str,
-        ) -> crate::error::Result<bool> {
-            Ok(self.verified_shas.contains(sha))
+        ) -> crate::error::Result<crate::github::CommitSignals> {
+            if !self.verified_shas.contains(sha) {
+                return Ok(crate::github::CommitSignals::missing());
+            }
+            Ok(crate::github::CommitSignals {
+                exists: true,
+                signed: self.signed_shas.contains(sha),
+                commit_date: self.commit_dates.get(sha).cloned(),
+            })
         }
         fn resolve_tag(
             &self,
@@ -972,22 +979,6 @@ mod tests {
                 crate::github::ReachabilityStatus::Unreachable
             })
         }
-        fn is_commit_signed(
-            &self,
-            _owner: &str,
-            _repo: &str,
-            sha: &str,
-        ) -> crate::error::Result<bool> {
-            Ok(self.signed_shas.contains(sha))
-        }
-        fn get_commit_date(
-            &self,
-            _owner: &str,
-            _repo: &str,
-            sha: &str,
-        ) -> crate::error::Result<Option<String>> {
-            Ok(self.commit_dates.get(sha).cloned())
-        }
         fn get_tag_creation_date(
             &self,
             _owner: &str,
@@ -1017,7 +1008,9 @@ mod tests {
                 repo: String::new(),
                 old_sha: String::new(),
                 new_sha: String::new(),
+                status: crate::github::CompareStatus::Identical,
                 ahead_by: 0,
+                behind_by: 0,
                 files_changed: 0,
                 commit_summaries: Vec::new(),
                 html_url: String::new(),

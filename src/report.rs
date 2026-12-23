@@ -1,5 +1,7 @@
 use crate::audit::AuditFinding;
-use crate::github::{CompareResult, VerificationResult, VerificationStatus};
+use crate::github::{
+    COMPARE_FILE_LIMIT, CompareResult, CompareStatus, VerificationResult, VerificationStatus,
+};
 use crate::output::say;
 use crate::policy::{self, Policy};
 use crate::scanner::{ActionRefChange, ContainerRef, ContainerRefKind, SkippedRef, SkippedRefKind};
@@ -129,7 +131,9 @@ pub(crate) fn print_results(results: &[VerificationResult], strict: bool, policy
             match &r.status {
                 VerificationStatus::Verified => n_pass += 1,
                 VerificationStatus::Skipped => n_skip += 1,
-                VerificationStatus::NotFound | VerificationStatus::CommentMismatch { .. } => {
+                VerificationStatus::NotFound
+                | VerificationStatus::CommentMismatch { .. }
+                | VerificationStatus::Unchecked { .. } => {
                     n_fail += 1;
                 }
                 VerificationStatus::MutableRef { resolved } => {
@@ -258,6 +262,9 @@ fn format_result(
             (tag, detail, is_fail)
         }
         VerificationStatus::Skipped => ("SKIP", "no token — SHA not verified".into(), false),
+        VerificationStatus::Unchecked { reason } => {
+            ("FAIL", format!("could not be checked — {reason}"), true)
+        }
     }
 }
 
@@ -281,6 +288,26 @@ fn format_container_ref(r: &ContainerRef, strict: bool) -> (&'static str, String
     }
 }
 
+/// Direction and size of an update. A move to an older or unrelated commit must
+/// not read like an update with nothing in it.
+fn describe_comparison(cr: &CompareResult) -> String {
+    let (ahead, behind) = (cr.ahead_by, cr.behind_by);
+    let more = if cr.files_changed >= COMPARE_FILE_LIMIT {
+        "+"
+    } else {
+        ""
+    };
+    let files = format!("{}{more} files", cr.files_changed);
+    match cr.status {
+        CompareStatus::Ahead => format!("{ahead} commits, {files}"),
+        CompareStatus::Behind => format!("DOWNGRADE: {behind} commits older"),
+        CompareStatus::Diverged => {
+            format!("DIVERGED: adds {ahead} commits, drops {behind}, {files}")
+        }
+        CompareStatus::Identical => "same commit".to_string(),
+    }
+}
+
 pub(crate) fn print_upstream_changes(results: &[CompareResult]) {
     if results.is_empty() {
         return;
@@ -295,22 +322,16 @@ pub(crate) fn print_upstream_changes(results: &[CompareResult]) {
         let old_short = &cr.old_sha[..cr.old_sha.len().min(12)];
         let new_short = &cr.new_sha[..cr.new_sha.len().min(12)];
         say!(
-            "  {}/{}  {} \u{2192} {}  ({} commits, {} files)",
+            "  {}/{}  {} \u{2192} {}  ({})",
             cr.owner,
             cr.repo,
             old_short,
             new_short,
-            cr.ahead_by,
-            cr.files_changed,
+            describe_comparison(cr),
         );
 
         let max_summaries = 5;
-        for (i, summary) in cr.commit_summaries.iter().enumerate() {
-            if i >= max_summaries {
-                let remaining = cr.commit_summaries.len() - max_summaries;
-                say!("    ... and {remaining} more");
-                break;
-            }
+        for summary in cr.commit_summaries.iter().take(max_summaries) {
             let truncated: std::borrow::Cow<'_, str> = if summary.len() > 72 {
                 let end = summary
                     .char_indices()
@@ -323,6 +344,11 @@ pub(crate) fn print_upstream_changes(results: &[CompareResult]) {
                 summary.as_str().into()
             };
             say!("    - {truncated}");
+        }
+        let shown = cr.commit_summaries.len().min(max_summaries);
+        let remaining = (cr.ahead_by as usize).saturating_sub(shown);
+        if remaining > 0 {
+            println!("    ... and {remaining} more");
         }
 
         if !cr.html_url.is_empty() {
@@ -501,13 +527,16 @@ pub(crate) fn scan_json(
             .join(", ");
         let _ = writeln!(
             out,
-            "    {{\"action\": {}, \"old_sha\": {}, \"new_sha\": {}, \"ahead_by\": {}, \
-             \"files_changed\": {}, \"html_url\": {}, \"commits\": [{summaries}]}}{comma}",
+            "    {{\"action\": {}, \"old_sha\": {}, \"new_sha\": {}, \"status\": {}, \
+             \"ahead_by\": {}, \"behind_by\": {}, \"files_changed\": {}, \"files_truncated\": {}, \"html_url\": {}, \"commits\": [{summaries}]}}{comma}",
             quote(&format!("{}/{}", c.owner, c.repo)),
             quote(&c.old_sha),
             quote(&c.new_sha),
+            quote(c.status.name()),
             c.ahead_by,
+            c.behind_by,
             c.files_changed,
+            c.files_changed >= COMPARE_FILE_LIMIT,
             quote(&c.html_url),
         );
     }
@@ -538,4 +567,64 @@ fn textwrap(s: &str, width: usize) -> Vec<String> {
         lines.push(current);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github::testing::pinned;
+
+    #[test]
+    fn an_unchecked_pin_fails_under_every_policy() {
+        let result = VerificationResult {
+            action_ref: pinned("a/b", "0123456789012345678901234567890123456789", None),
+            status: VerificationStatus::Unchecked {
+                reason: "GitHub is down".into(),
+            },
+        };
+        for pin in [
+            policy::PinPolicy::Deny,
+            policy::PinPolicy::Warn,
+            policy::PinPolicy::Off,
+        ] {
+            let (tag, detail, failed) = format_result(&result, false, pin);
+            assert_eq!(
+                (tag, detail.as_str(), failed),
+                ("FAIL", "could not be checked — GitHub is down", true)
+            );
+        }
+    }
+
+    #[test]
+    fn comparisons_say_which_way_they_go() {
+        for (status, files_changed, expected) in [
+            (CompareStatus::Ahead, 2, "3 commits, 2 files"),
+            (
+                CompareStatus::Ahead,
+                COMPARE_FILE_LIMIT,
+                "3 commits, 300+ files",
+            ),
+            (CompareStatus::Behind, 0, "DOWNGRADE: 7 commits older"),
+            (
+                CompareStatus::Diverged,
+                2,
+                "DIVERGED: adds 3 commits, drops 7, 2 files",
+            ),
+            (CompareStatus::Identical, 0, "same commit"),
+        ] {
+            let result = CompareResult {
+                owner: "a".into(),
+                repo: "b".into(),
+                old_sha: String::new(),
+                new_sha: String::new(),
+                status,
+                ahead_by: 3,
+                behind_by: 7,
+                files_changed,
+                commit_summaries: Vec::new(),
+                html_url: String::new(),
+            };
+            assert_eq!(describe_comparison(&result), expected);
+        }
+    }
 }

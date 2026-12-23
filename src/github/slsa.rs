@@ -40,32 +40,39 @@
 //! }
 //! ```
 //!
-//! v1 verifier checks: presence, subject digest binding, builder.id prefix,
-//! and predicateType. Sigstore cryptographic signature verification is v2.
+//! SLSA v0.1 and v0.2 predicates put the builder at `predicate.builder.id`
+//! instead.
+//!
+//! For a repository with immutable releases, the same endpoint returns a
+//! *release* attestation: GitHub's own statement that a tag is a commit, signed
+//! by GitHub's private CA. It is not build provenance and never counts as such.
 
+use super::json::parse_json_doc;
+use super::sigstore::{self, FulcioSpki, SignerIdentity};
 use crate::error::{Context, Result};
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::Yaml;
 
-/// Known-good GitHub Actions builder prefixes. SLSA v1 attestations emitted
-/// by the default GitHub Actions runner use an identity rooted at
-/// `https://github.com/actions/...`.
+const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/";
+
+/// Known-good GitHub Actions builder prefixes. Provenance can also name the
+/// workflow that ran as its builder; see `is_trusted_builder`.
 const TRUSTED_BUILDER_PREFIXES: &[&str] =
     &["https://github.com/actions/", "https://actions.github.io/"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AttestationVerdict {
-    /// Attestation exists, subject binds to the pinned SHA, builder is trusted,
-    /// and (when crypto material is present) the DSSE signature verifies against
-    /// the cert's EC public key.
+    /// The subject binds to the pinned SHA, the builder is trusted, the DSSE
+    /// signature verifies, and the signing cert chains to Fulcio and names a
+    /// workflow of this repository.
+    ///
+    /// The time of signing is not proven: Fulcio leaves live for ten minutes,
+    /// so telling a signature made in that window from one made later with a
+    /// leaked key takes a transparency log or timestamp, which hasp does not
+    /// check.
     Verified {
         workflow_ref: Option<String>,
         builder_id: String,
-        signer_identity: Option<super::sigstore::SignerIdentity>,
-        /// `Some(true)`: DSSE ECDSA signature verified against the cert's
-        /// `SubjectPublicKeyInfo`. `Some(false)`: verification was attempted
-        /// but failed. `None`: no cert / no signature in the bundle, so
-        /// there was nothing to verify.
-        signature_verified: Option<bool>,
+        signer_identity: SignerIdentity,
     },
     /// No attestation was present for this SHA.
     Missing,
@@ -80,14 +87,17 @@ pub(crate) enum AttestationVerdict {
     /// treated as verified — an attacker could otherwise publish an unsigned
     /// attestation with an arbitrary subject SHA and a trusted builder id.
     Unsigned { reason: String },
-    /// The DSSE signature and Fulcio chain verify, but the leaf cert's
-    /// Subject Alternative Name (the workflow identity that minted the
-    /// attestation) does not belong to the action's own `owner/repo`. Without
-    /// this binding a valid Fulcio leaf for *any* repo would be accepted.
+    /// The DSSE signature and Fulcio chain verify, but the leaf cert does not
+    /// name a GitHub Actions workflow of the action's own `owner/repo`. A valid
+    /// Fulcio leaf is easy to get: any other repository's workflow has one, and
+    /// so does anyone who signs in with an email address.
     IdentityMismatch {
-        subject_uri: String,
+        reason: String,
         expected_repo: String,
     },
+    /// GitHub attests that this commit is an immutable release. Not SLSA, and
+    /// its signature is not verified.
+    ReleaseOnly { tag: Option<String> },
     /// Attestation exists but the builder identity is not one we trust.
     UntrustedBuilder { builder_id: String },
     /// Attestation exists but the predicateType isn't SLSA v0.2 or v1.
@@ -118,11 +128,28 @@ pub(crate) fn verify_attestation_response(
     owner: &str,
     repo: &str,
 ) -> Result<AttestationVerdict> {
-    let doc = YamlLoader::load_from_str(body).context("Invalid attestation JSON envelope")?;
-    let doc = doc.into_iter().next().unwrap_or(Yaml::Null);
+    verify_against(
+        sigstore::fulcio_intermediate(),
+        body,
+        expected_sha,
+        owner,
+        repo,
+    )
+}
+
+/// `ca` is the CA that has to have issued the signing certs, or `None` if the
+/// bundled one is unusable.
+fn verify_against(
+    ca: Option<&FulcioSpki>,
+    body: &str,
+    expected_sha: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<AttestationVerdict> {
+    let doc = parse_json_doc(body).context("GitHub's attestation listing is not valid JSON")?;
     let map = doc
         .as_hash()
-        .context("Attestation envelope was not a JSON object")?;
+        .context("GitHub's attestation listing is not a JSON object")?;
 
     let attestations = map
         .get(&Yaml::String("attestations".to_string()))
@@ -138,10 +165,11 @@ pub(crate) fn verify_attestation_response(
     // Verified always wins. Otherwise we report the strongest negative signal
     // across all attestations: a SubjectMismatch (tampered binding) outranks an
     // UntrustedBuilder, which outranks an UnknownPredicate, which outranks a
-    // MalformedAttestation (raw parse failure carries the least signal).
+    // MalformedAttestation. A release attestation is no problem at all, so it
+    // only shows when there is nothing else to say.
     let mut best_negative: Option<AttestationVerdict> = None;
     for attestation in attestations {
-        match verify_single_attestation(attestation, expected_sha, owner, repo) {
+        match verify_single_attestation(ca, attestation, expected_sha, owner, repo) {
             Ok(verdict @ AttestationVerdict::Verified { .. }) => {
                 return Ok(verdict);
             }
@@ -164,20 +192,22 @@ pub(crate) fn verify_attestation_response(
 
 const fn verdict_rank(v: &AttestationVerdict) -> u8 {
     match v {
-        AttestationVerdict::SignatureInvalid { .. } => 9,
-        AttestationVerdict::ChainInvalid { .. } => 8,
-        AttestationVerdict::IdentityMismatch { .. } => 7,
-        AttestationVerdict::SubjectMismatch { .. } => 6,
-        AttestationVerdict::UntrustedIssuer { .. } => 5,
-        AttestationVerdict::Unsigned { .. } => 4,
-        AttestationVerdict::UntrustedBuilder { .. } => 3,
-        AttestationVerdict::UnknownPredicate { .. } => 2,
-        AttestationVerdict::MalformedAttestation(_) => 1,
+        AttestationVerdict::SignatureInvalid { .. } => 10,
+        AttestationVerdict::ChainInvalid { .. } => 9,
+        AttestationVerdict::IdentityMismatch { .. } => 8,
+        AttestationVerdict::SubjectMismatch { .. } => 7,
+        AttestationVerdict::UntrustedIssuer { .. } => 6,
+        AttestationVerdict::Unsigned { .. } => 5,
+        AttestationVerdict::UntrustedBuilder { .. } => 4,
+        AttestationVerdict::UnknownPredicate { .. } => 3,
+        AttestationVerdict::MalformedAttestation(_) => 2,
+        AttestationVerdict::ReleaseOnly { .. } => 1,
         AttestationVerdict::Verified { .. } | AttestationVerdict::Missing => 0,
     }
 }
 
 fn verify_single_attestation(
+    ca: Option<&FulcioSpki>,
     attestation: &Yaml,
     expected_sha: &str,
     owner: &str,
@@ -191,11 +221,11 @@ fn verify_single_attestation(
         .as_hash()
         .context("in-toto statement was not a JSON object")?;
 
-    let predicate_type = statement_map
-        .get(&Yaml::String("predicateType".to_string()))
+    let predicate_type = field(statement_map, "predicateType")
         .and_then(Yaml::as_str)
         .unwrap_or("");
-    if !is_slsa_provenance_predicate(predicate_type) {
+    let is_release = predicate_type.starts_with(RELEASE_PREDICATE_PREFIX);
+    if !is_release && !is_slsa_provenance_predicate(predicate_type) {
         return Ok(AttestationVerdict::UnknownPredicate {
             predicate_type: predicate_type.to_string(),
         });
@@ -204,22 +234,29 @@ fn verify_single_attestation(
     if let Some(mismatch) = check_subject_binding(statement_map, expected_sha) {
         return Ok(mismatch);
     }
+    if is_release {
+        return Ok(AttestationVerdict::ReleaseOnly {
+            tag: path(statement_map, &["predicate", "tag"])
+                .and_then(Yaml::as_str)
+                .map(str::to_string),
+        });
+    }
+
+    let bundle = attestation
+        .as_hash()
+        .and_then(|m| field(m, "bundle"))
+        .and_then(Yaml::as_hash)
+        .context("attestation missing `bundle`")?;
+    let identity = sigstore::extract_identity_from_bundle(bundle);
 
     let builder_id = extract_builder_id(statement_map);
-    if !is_trusted_builder(&builder_id) {
+    if !is_trusted_builder(&builder_id, identity.as_ref()) {
         return Ok(AttestationVerdict::UntrustedBuilder { builder_id });
     }
 
-    // Evidence layer (v2.1): pull the signer identity from the cert if present.
-    let bundle = attestation
-        .as_hash()
-        .and_then(|m| m.get(&Yaml::String("bundle".to_string())))
-        .and_then(Yaml::as_hash);
-    let signer_identity = bundle.and_then(super::sigstore::extract_identity_from_bundle);
-
     // If we have a cert and its issuer clearly isn't Fulcio-shaped, treat
-    // that as a distinct verdict rather than lumping it into `Verified`.
-    if let Some(identity) = signer_identity.as_ref()
+    // that as a distinct verdict rather than lumping it into `ChainInvalid`.
+    if let Some(identity) = identity.as_ref()
         && identity.issuer_cn.is_some()
         && !identity.looks_like_fulcio()
     {
@@ -229,14 +266,9 @@ fn verify_single_attestation(
         });
     }
 
-    // DSSE signature verification (v2.2a) runs before chain validation so a
-    // tampered payload is flagged even when the chain is also bogus.
-    //
-    // FAIL CLOSED: absent crypto material (`NotAttempted`) is NOT a pass. An
-    // attestation whose bundle has a `dsseEnvelope.payload` but no certificate
-    // (or no signature, or an unsupported key type) is UNSIGNED — treating it
-    // as `Verified` let an attacker bind an arbitrary subject SHA to a trusted
-    // builder id with zero cryptographic proof.
+    // The signature is checked before the chain so that a tampered payload is
+    // flagged as such even when the chain is also bogus. Missing crypto
+    // material is not a pass: it means the attestation proves nothing.
     match verify_dsse_signature(bundle) {
         DsseResult::Verified => {}
         DsseResult::Invalid(reason) => {
@@ -250,63 +282,84 @@ fn verify_single_attestation(
             });
         }
     }
-
-    // Chain validation (v2.2b): verify leaf was signed by bundled Fulcio
-    // intermediate. `NoMaterial` (no cert to chain) is likewise NOT a pass.
-    let Some(bundle_map) = bundle else {
-        return Ok(AttestationVerdict::Unsigned {
-            reason: "attestation has no Sigstore bundle to verify".to_string(),
-        });
-    };
-    match super::sigstore::verify_chain_to_fulcio(bundle_map) {
-        super::sigstore::ChainVerdict::VerifiedAgainstFulcio => {}
-        super::sigstore::ChainVerdict::NoMaterial => {
+    match sigstore::verify_chain_to(ca, bundle) {
+        sigstore::ChainVerdict::VerifiedAgainstFulcio => {}
+        sigstore::ChainVerdict::NoMaterial => {
             return Ok(AttestationVerdict::Unsigned {
                 reason: "attestation bundle has no certificate chain to verify".to_string(),
             });
         }
-        super::sigstore::ChainVerdict::IssuerMismatch => {
+        sigstore::ChainVerdict::IssuerMismatch => {
             return Ok(AttestationVerdict::ChainInvalid {
                 reason: "leaf cert issuer does not match bundled Sigstore \
                          public-good Fulcio intermediate"
                     .to_string(),
             });
         }
-        super::sigstore::ChainVerdict::SignatureInvalid => {
+        sigstore::ChainVerdict::SignatureInvalid => {
             return Ok(AttestationVerdict::ChainInvalid {
                 reason: "leaf cert's signature does not verify against bundled \
                          Sigstore public-good Fulcio intermediate"
                     .to_string(),
             });
         }
-        super::sigstore::ChainVerdict::Malformed(msg) => {
+        sigstore::ChainVerdict::Malformed(msg) => {
             return Ok(AttestationVerdict::MalformedAttestation(msg));
         }
     }
 
-    // Identity binding: the leaf cert's SAN URI names the exact workflow that
-    // minted the attestation. Bind it to the action's own repo — otherwise a
-    // valid Fulcio leaf minted for ANY repo (an attacker's own workflow) would
-    // be accepted as proof for someone else's SHA.
-    if let Some(identity) = signer_identity.as_ref()
-        && let Some(uri) = identity.subject_uri.as_deref()
-        && !san_uri_matches_repo(uri, owner, repo)
-    {
-        return Ok(AttestationVerdict::IdentityMismatch {
-            subject_uri: uri.to_string(),
+    match check_identity(identity, owner, repo) {
+        Ok(signer_identity) => Ok(AttestationVerdict::Verified {
+            workflow_ref: extract_workflow_ref(statement_map),
+            builder_id,
+            signer_identity,
+        }),
+        Err(reason) => Ok(AttestationVerdict::IdentityMismatch {
+            reason,
             expected_repo: format!("{owner}/{repo}"),
-        });
+        }),
     }
+}
 
-    let workflow_ref = extract_workflow_ref(statement_map);
-    Ok(AttestationVerdict::Verified {
-        workflow_ref,
-        builder_id,
-        signer_identity,
-        // Reaching here means the DSSE signature verified AND the cert chained
-        // to Fulcio AND the identity bound to the repo.
-        signature_verified: Some(true),
-    })
+/// Require the signing cert to name a GitHub Actions workflow of `owner/repo`.
+/// Anything missing or unreadable is a mismatch, with the reason as the error.
+fn check_identity(
+    identity: Option<SignerIdentity>,
+    owner: &str,
+    repo: &str,
+) -> std::result::Result<SignerIdentity, String> {
+    let identity = identity.ok_or("the identity in its certificate cannot be read")?;
+    let Some(uri) = identity.subject_uri.as_deref() else {
+        return Err("its certificate names no workflow (it has no URI identity)".to_string());
+    };
+    if !identity.is_github_actions() {
+        return Err(format!(
+            "its certificate for `{uri}` was issued on the word of `{}`, not GitHub Actions",
+            identity
+                .oidc_issuer
+                .as_deref()
+                .unwrap_or("an unnamed issuer")
+        ));
+    }
+    if !san_uri_matches_repo(uri, owner, repo) {
+        return Err(format!(
+            "its certificate names the workflow `{uri}`, which does not belong to `{owner}/{repo}`"
+        ));
+    }
+    Ok(identity)
+}
+
+fn field<'a>(map: &'a yaml_rust2::yaml::Hash, key: &str) -> Option<&'a Yaml> {
+    map.get(&Yaml::String(key.to_string()))
+}
+
+/// Follow nested object keys.
+fn path<'a>(map: &'a yaml_rust2::yaml::Hash, keys: &[&str]) -> Option<&'a Yaml> {
+    let (last, parents) = keys.split_last()?;
+    let map = parents
+        .iter()
+        .try_fold(map, |map, key| field(map, key).and_then(Yaml::as_hash))?;
+    field(map, last)
 }
 
 /// True when a Fulcio leaf's SAN URI belongs to `owner/repo`. GitHub Actions
@@ -339,10 +392,7 @@ enum DsseResult {
 /// attestation cert's `SubjectPublicKeyInfo`. DSSE v1 PAE is:
 ///   `"DSSEv1" SP LEN(payloadType) SP payloadType SP LEN(payload) SP payload`
 /// where SP = 0x20 and LEN is ASCII-decimal byte length.
-fn verify_dsse_signature(bundle: Option<&yaml_rust2::yaml::Hash>) -> DsseResult {
-    let Some(bundle) = bundle else {
-        return DsseResult::NotAttempted;
-    };
+fn verify_dsse_signature(bundle: &yaml_rust2::yaml::Hash) -> DsseResult {
     let Some(envelope) = bundle
         .get(&Yaml::String("dsseEnvelope".to_string()))
         .and_then(Yaml::as_hash)
@@ -384,7 +434,7 @@ fn verify_dsse_signature(bundle: Option<&yaml_rust2::yaml::Hash>) -> DsseResult 
         return DsseResult::Invalid("base64 decode failed for DSSE signature".into());
     };
 
-    let Some(pubkey) = super::sigstore::extract_spki_ec_point_from_bundle(bundle) else {
+    let Some(pubkey) = sigstore::extract_spki_ec_point_from_bundle(bundle) else {
         return DsseResult::NotAttempted;
     };
 
@@ -450,9 +500,9 @@ fn extract_in_toto_statement(
     let decoded = base64_decode(payload_b64).context("dsseEnvelope.payload is not valid base64")?;
     let statement_text = std::str::from_utf8(&decoded)
         .context("dsseEnvelope.payload did not decode to valid UTF-8")?;
-    let statement_docs = YamlLoader::load_from_str(statement_text)
-        .context("dsseEnvelope.payload was not valid JSON")?;
-    Ok(Ok(statement_docs.into_iter().next().unwrap_or(Yaml::Null)))
+    parse_json_doc(statement_text)
+        .context("dsseEnvelope.payload was not valid JSON")
+        .map(Ok)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -524,32 +574,26 @@ fn check_subject_binding(
 }
 
 fn extract_builder_id(statement_map: &yaml_rust2::yaml::Hash) -> String {
-    statement_map
-        .get(&Yaml::String("predicate".to_string()))
-        .and_then(Yaml::as_hash)
-        .and_then(|m| m.get(&Yaml::String("runDetails".to_string())))
-        .and_then(Yaml::as_hash)
-        .and_then(|m| m.get(&Yaml::String("builder".to_string())))
-        .and_then(Yaml::as_hash)
-        .and_then(|m| m.get(&Yaml::String("id".to_string())))
+    path(statement_map, &["predicate", "runDetails", "builder", "id"])
+        .or_else(|| path(statement_map, &["predicate", "builder", "id"]))
         .and_then(Yaml::as_str)
         .unwrap_or("")
         .to_string()
 }
 
 fn extract_workflow_ref(statement_map: &yaml_rust2::yaml::Hash) -> Option<String> {
-    statement_map
-        .get(&Yaml::String("predicate".to_string()))
-        .and_then(Yaml::as_hash)
-        .and_then(|m| m.get(&Yaml::String("buildDefinition".to_string())))
-        .and_then(Yaml::as_hash)
-        .and_then(|m| m.get(&Yaml::String("externalParameters".to_string())))
-        .and_then(Yaml::as_hash)
-        .and_then(|m| m.get(&Yaml::String("workflow".to_string())))
-        .and_then(Yaml::as_hash)
-        .and_then(|m| m.get(&Yaml::String("ref".to_string())))
-        .and_then(Yaml::as_str)
-        .map(str::to_string)
+    path(
+        statement_map,
+        &[
+            "predicate",
+            "buildDefinition",
+            "externalParameters",
+            "workflow",
+            "ref",
+        ],
+    )
+    .and_then(Yaml::as_str)
+    .map(str::to_string)
 }
 
 fn is_slsa_provenance_predicate(predicate_type: &str) -> bool {
@@ -561,10 +605,16 @@ fn is_slsa_provenance_predicate(predicate_type: &str) -> bool {
     )
 }
 
-fn is_trusted_builder(id: &str) -> bool {
+/// A GitHub runner, or the very workflow the signing cert was issued to. The
+/// second is not taken on the attestation's word: the cert is verified, and has
+/// to belong to the action's repository, before anything counts as `Verified`.
+fn is_trusted_builder(id: &str, signer: Option<&SignerIdentity>) -> bool {
     TRUSTED_BUILDER_PREFIXES
         .iter()
         .any(|prefix| id.starts_with(prefix))
+        || signer
+            .and_then(|signer| signer.subject_uri.as_deref())
+            .is_some_and(|workflow| workflow == id)
 }
 
 /// Minimal base64 decoder — we already depend on the `base64` crate elsewhere
@@ -587,6 +637,9 @@ fn base64_decode(s: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::super::testing::certs::{
+        Key, certificate, name, oidc_issuer, oidc_issuer_v1, san_email, san_uri,
+    };
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -628,9 +681,13 @@ mod tests {
           }
         }"#;
         let body = envelope_around(stmt);
-        let verdict =
-            verify_attestation_response(&body, "abcdef0000000000000000000000000000000000", "a", "b")
-                .unwrap();
+        let verdict = verify_attestation_response(
+            &body,
+            "abcdef0000000000000000000000000000000000",
+            "a",
+            "b",
+        )
+        .unwrap();
         // This synthetic bundle has a dsseEnvelope but NO verificationMaterial /
         // certificate, so there is nothing to cryptographically verify. It must
         // be reported as Unsigned — NOT Verified. Trusting an unsigned
@@ -651,9 +708,13 @@ mod tests {
           "predicate": {"runDetails": {"builder": {"id": "https://github.com/actions/runner/x"}}}
         }"#;
         let body = envelope_around(stmt);
-        let verdict =
-            verify_attestation_response(&body, "1111111111111111111111111111111111111111", "a", "b")
-                .unwrap();
+        let verdict = verify_attestation_response(
+            &body,
+            "1111111111111111111111111111111111111111",
+            "a",
+            "b",
+        )
+        .unwrap();
         assert!(matches!(
             verdict,
             AttestationVerdict::SubjectMismatch { .. }
@@ -669,9 +730,13 @@ mod tests {
           "predicate": {"runDetails": {"builder": {"id": "https://evil.example.com/builder"}}}
         }"#;
         let body = envelope_around(stmt);
-        let verdict =
-            verify_attestation_response(&body, "abcdef0000000000000000000000000000000000", "a", "b")
-                .unwrap();
+        let verdict = verify_attestation_response(
+            &body,
+            "abcdef0000000000000000000000000000000000",
+            "a",
+            "b",
+        )
+        .unwrap();
         assert!(matches!(
             verdict,
             AttestationVerdict::UntrustedBuilder { .. }
@@ -696,253 +761,242 @@ mod tests {
         assert!(matches!(verdict, AttestationVerdict::Missing));
     }
 
-    #[test]
-    fn verifies_real_dsse_signature_end_to_end() {
-        // Generate a live ECDSA P-256 keypair with ring, sign a real DSSE
-        // PAE over the attestation payload, wrap the pubkey in a synthetic
-        // x509 cert. The synthetic cert can't pass chain-to-Fulcio
-        // validation (no real Fulcio private key at test time), so the
-        // top-level verdict is `ChainInvalid`. The DSSE signature itself
-        // *does* verify — we assert that by calling `verify_dsse_signature`
-        // directly against the same bundle.
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use ring::rand::SystemRandom;
-        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    const SHA: &str = "abcdef0000000000000000000000000000000000";
+    const WORKFLOW: &str = "https://github.com/a/b/.github/workflows/x.yml@refs/heads/main";
+    const GITHUB: &str = "https://token.actions.githubusercontent.com";
+    const RUNNER: &str = "https://github.com/actions/runner/github-hosted";
 
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-        let keypair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
-                .unwrap();
-        let pubkey_sec1 = keypair.public_key().as_ref().to_vec();
-        assert_eq!(
-            pubkey_sec1.len(),
-            65,
-            "SEC1 uncompressed P-256 point is 65 bytes"
-        );
-        assert_eq!(pubkey_sec1[0], 0x04);
+    /// A stand-in for Fulcio with a key the tests hold.
+    struct Ca {
+        key: Key,
+        spki: FulcioSpki,
+    }
 
-        let statement = r#"{
-          "_type": "https://in-toto.io/Statement/v1",
-          "subject": [{"name": "git", "digest": {"sha1": "abcdef0000000000000000000000000000000000"}}],
-          "predicateType": "https://slsa.dev/provenance/v1",
-          "predicate": {"runDetails": {"builder": {"id": "https://github.com/actions/runner/x"}}}
-        }"#;
-        let payload_bytes = statement.as_bytes();
-        let payload_type = "application/vnd.in-toto+json";
-        let mut pae: Vec<u8> = Vec::new();
-        pae.extend_from_slice(b"DSSEv1 ");
-        pae.extend_from_slice(payload_type.len().to_string().as_bytes());
-        pae.push(b' ');
-        pae.extend_from_slice(payload_type.as_bytes());
-        pae.push(b' ');
-        pae.extend_from_slice(payload_bytes.len().to_string().as_bytes());
-        pae.push(b' ');
-        pae.extend_from_slice(payload_bytes);
+    impl Ca {
+        const NAME: &str = "sigstore-intermediate";
 
-        let sig = keypair.sign(&rng, &pae).unwrap();
-        let sig_b64 = STANDARD.encode(sig.as_ref());
-        let payload_b64 = STANDARD.encode(payload_bytes);
-        let cert_der = build_cert_with_pubkey(&pubkey_sec1);
-        let cert_b64 = STANDARD.encode(&cert_der);
+        fn new() -> Self {
+            let key = Key::new(true);
+            let spki = FulcioSpki {
+                point: key.point(),
+                subject: name(Self::NAME),
+            };
+            Self { key, spki }
+        }
 
-        let bundle_text = format!(
-            r#"{{
-                "attestations": [{{
-                    "bundle": {{
-                        "dsseEnvelope": {{
-                            "payloadType": "{payload_type}",
-                            "payload": "{payload_b64}",
-                            "signatures": [{{"keyid": "", "sig": "{sig_b64}"}}]
-                        }},
-                        "verificationMaterial": {{
-                            "certificate": {{"rawBytes": "{cert_b64}"}}
-                        }}
-                    }}
-                }}]
-            }}"#
-        );
-
-        // Direct DSSE verification against the synthetic bundle (bypasses chain check).
-        let parsed = YamlLoader::load_from_str(&bundle_text).unwrap();
-        let root = &parsed[0];
-        let attestations = root
-            .as_hash()
-            .unwrap()
-            .get(&Yaml::String("attestations".to_string()))
-            .unwrap()
-            .as_vec()
-            .unwrap();
-        let bundle_hash = attestations[0]
-            .as_hash()
-            .unwrap()
-            .get(&Yaml::String("bundle".to_string()))
-            .unwrap()
-            .as_hash()
-            .unwrap();
-        assert!(
-            matches!(
-                verify_dsse_signature(Some(bundle_hash)),
-                DsseResult::Verified
-            ),
-            "DSSE verification should succeed on matching keypair"
-        );
-
-        // Top-level verdict: ChainInvalid because the synthetic cert doesn't
-        // chain to the bundled Fulcio intermediate. Chain validation is the
-        // v2.2b layer; it correctly rejects self-signed / non-Fulcio certs
-        // even when the DSSE signature is valid.
-        let verdict =
-            verify_attestation_response(
-                &bundle_text,
-                "abcdef0000000000000000000000000000000000",
-                "a",
-                "b",
+        /// An attestation listing with one bundle: `statement`, signed by a leaf
+        /// with these extensions.
+        fn attest(&self, statement: &str, extensions: &[Vec<u8>]) -> String {
+            let leaf = Key::new(false);
+            let cert = certificate("leaf", &leaf, Self::NAME, &self.key, extensions);
+            let payload_type = "application/vnd.in-toto+json";
+            let pae = format!(
+                "DSSEv1 {} {payload_type} {} {statement}",
+                payload_type.len(),
+                statement.len()
+            );
+            format!(
+                r#"{{"attestations": [{{"bundle": {{
+                    "dsseEnvelope": {{
+                        "payloadType": "{payload_type}",
+                        "payload": "{}",
+                        "signatures": [{{"sig": "{}"}}]
+                    }},
+                    "verificationMaterial": {{"certificate": {{"rawBytes": "{}"}}}}
+                }}}}]}}"#,
+                STANDARD.encode(statement),
+                STANDARD.encode(leaf.sign(pae.as_bytes())),
+                STANDARD.encode(cert),
             )
-            .unwrap();
-        assert!(
-            matches!(verdict, AttestationVerdict::ChainInvalid { .. }),
-            "expected ChainInvalid for synthetic cert, got {verdict:?}"
+        }
+
+        fn verify(&self, body: &str) -> AttestationVerdict {
+            verify_against(Some(&self.spki), body, SHA, "a", "b").unwrap()
+        }
+    }
+
+    fn statement(version: &str, predicate: &str) -> String {
+        format!(
+            r#"{{"_type": "https://in-toto.io/Statement/v1",
+                "subject": [{{"name": "git", "digest": {{"sha1": "{SHA}"}}}}],
+                "predicateType": "https://slsa.dev/provenance/{version}",
+                "predicate": {predicate}}}"#
+        )
+    }
+
+    fn v1(builder: &str) -> String {
+        let run = format!(r#"{{"runDetails": {{"builder": {{"id": "{builder}"}}}}}}"#);
+        statement("v1", &run)
+    }
+
+    #[test]
+    fn a_workflow_of_the_repository_can_vouch_for_a_commit() {
+        let ca = Ca::new();
+        for extensions in [
+            [san_uri(WORKFLOW), oidc_issuer(GITHUB)],
+            [san_uri(WORKFLOW), oidc_issuer_v1(GITHUB)],
+            [
+                san_uri(WORKFLOW),
+                oidc_issuer(&format!("{GITHUB}/some-enterprise")),
+            ],
+        ] {
+            let verdict = ca.verify(&ca.attest(&v1(RUNNER), &extensions));
+            assert!(
+                matches!(&verdict, AttestationVerdict::Verified { signer_identity, .. }
+                    if signer_identity.subject_uri.as_deref() == Some(WORKFLOW)),
+                "{verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_identity_cannot() {
+        let ca = Ca::new();
+        let other = "https://github.com/evil/x/.github/workflows/x.yml@refs/heads/main";
+        for (extensions, reason) in [
+            (
+                vec![san_uri(other), oidc_issuer(GITHUB)],
+                "does not belong to",
+            ),
+            (
+                vec![
+                    san_email("me@example.com"),
+                    oidc_issuer("https://accounts.google.com"),
+                ],
+                "names no workflow",
+            ),
+            (vec![oidc_issuer(GITHUB)], "names no workflow"),
+            (vec![san_uri(WORKFLOW)], "an unnamed issuer"),
+            (
+                vec![
+                    san_uri(WORKFLOW),
+                    oidc_issuer("https://accounts.google.com"),
+                ],
+                "accounts.google.com",
+            ),
+            (
+                vec![
+                    san_uri(WORKFLOW),
+                    oidc_issuer(&format!("{GITHUB}.evil.example")),
+                ],
+                "evil.example",
+            ),
+        ] {
+            let verdict = ca.verify(&ca.attest(&v1(RUNNER), &extensions));
+            let AttestationVerdict::IdentityMismatch { reason: got, .. } = &verdict else {
+                panic!("{reason}: got {verdict:?}");
+            };
+            assert!(got.contains(reason), "{got}");
+        }
+    }
+
+    #[test]
+    fn reads_the_builder_of_every_supported_version() {
+        let ca = Ca::new();
+        let extensions = [san_uri(WORKFLOW), oidc_issuer(GITHUB)];
+        let v02 =
+            |builder: &str| statement("v0.2", &format!(r#"{{"builder": {{"id": "{builder}"}}}}"#));
+        for (statement, trusted) in [
+            (v02(RUNNER), true),
+            (v02("https://evil.example"), false),
+            // The builder may also be the workflow itself, but only the one the
+            // certificate was issued to.
+            (v1(WORKFLOW), true),
+            (v1(&WORKFLOW.replace("x.yml", "y.yml")), false),
+        ] {
+            let verdict = ca.verify(&ca.attest(&statement, &extensions));
+            assert_eq!(
+                matches!(verdict, AttestationVerdict::Verified { .. }),
+                trusted,
+                "{verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn statements_may_escape_non_ascii_text() {
+        let ca = Ca::new();
+        let predicate = format!(
+            r#"{{"note": "\ud83d\ude80", "runDetails": {{"builder": {{"id": "{RUNNER}"}}}}}}"#
         );
+        let body = ca.attest(
+            &statement("v1", &predicate),
+            &[san_uri(WORKFLOW), oidc_issuer(GITHUB)],
+        );
+        assert!(matches!(
+            ca.verify(&body),
+            AttestationVerdict::Verified { .. }
+        ));
+    }
+
+    #[test]
+    fn a_good_signature_from_another_ca_is_not_enough() {
+        let body = Ca::new().attest(&v1(RUNNER), &[san_uri(WORKFLOW), oidc_issuer(GITHUB)]);
+        assert!(matches!(
+            Ca::new().verify(&body),
+            AttestationVerdict::ChainInvalid { .. }
+        ));
+        assert!(matches!(
+            verify_attestation_response(&body, SHA, "a", "b").unwrap(),
+            AttestationVerdict::ChainInvalid { .. }
+        ));
     }
 
     #[test]
     fn flags_tampered_payload_as_signature_invalid() {
-        // Same keypair, same cert -- but swap the payload after signing. The
-        // signature should fail verification.
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use ring::rand::SystemRandom;
-        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
-
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-        let keypair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
-                .unwrap();
-        let pubkey_sec1 = keypair.public_key().as_ref().to_vec();
-
-        let original = br#"{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"x","digest":{"sha1":"abcdef0000000000000000000000000000000000"}}],"predicateType":"https://slsa.dev/provenance/v1","predicate":{"runDetails":{"builder":{"id":"https://github.com/actions/runner/x"}}}}"#;
-        let payload_type = "application/vnd.in-toto+json";
-
-        let mut pae: Vec<u8> = Vec::new();
-        pae.extend_from_slice(b"DSSEv1 ");
-        pae.extend_from_slice(payload_type.len().to_string().as_bytes());
-        pae.push(b' ');
-        pae.extend_from_slice(payload_type.as_bytes());
-        pae.push(b' ');
-        pae.extend_from_slice(original.len().to_string().as_bytes());
-        pae.push(b' ');
-        pae.extend_from_slice(original);
-        let sig = keypair.sign(&rng, &pae).unwrap();
-        let sig_b64 = STANDARD.encode(sig.as_ref());
-
-        // Tampered payload has the *same SHA binding* (so subject-mismatch
-        // doesn't fire) but a different byte somewhere -- flip the builder
-        // URL to force a signature mismatch without upsetting the structural
-        // checks that run before signature verification.
-        let tampered = br#"{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"x","digest":{"sha1":"abcdef0000000000000000000000000000000000"}}],"predicateType":"https://slsa.dev/provenance/v1","predicate":{"runDetails":{"builder":{"id":"https://github.com/actions/runner/y"}}}}"#;
-        let tampered_b64 = STANDARD.encode(tampered);
-        let cert_b64 = STANDARD.encode(build_cert_with_pubkey(&pubkey_sec1));
-
-        let bundle = format!(
-            r#"{{
-                "attestations": [{{
-                    "bundle": {{
-                        "dsseEnvelope": {{
-                            "payloadType": "{payload_type}",
-                            "payload": "{tampered_b64}",
-                            "signatures": [{{"keyid": "", "sig": "{sig_b64}"}}]
-                        }},
-                        "verificationMaterial": {{
-                            "certificate": {{"rawBytes": "{cert_b64}"}}
-                        }}
-                    }}
-                }}]
-            }}"#
+        let ca = Ca::new();
+        let body = ca.attest(&v1(RUNNER), &[san_uri(WORKFLOW), oidc_issuer(GITHUB)]);
+        // Same subject and a builder that is trusted too, so that only the
+        // signature can tell.
+        let tampered = body.replace(
+            &STANDARD.encode(v1(RUNNER)),
+            &STANDARD.encode(v1(&format!("{RUNNER}2"))),
         );
-
-        let verdict =
-            verify_attestation_response(&bundle, "abcdef0000000000000000000000000000000000", "a", "b")
-                .unwrap();
-        assert!(
-            matches!(verdict, AttestationVerdict::SignatureInvalid { .. }),
-            "expected SignatureInvalid, got {verdict:?}"
-        );
+        assert_ne!(body, tampered);
+        assert!(matches!(
+            ca.verify(&tampered),
+            AttestationVerdict::SignatureInvalid { .. }
+        ));
     }
 
-    /// Synthetic cert wrapping a caller-supplied EC P-256 SEC1 uncompressed
-    /// pubkey (65 bytes). Issuer CN and SAN URI are hardcoded to make the
-    /// cert look Fulcio-shaped so the verifier doesn't short-circuit on
-    /// `UntrustedIssuer` before reaching signature verification.
-    fn build_cert_with_pubkey(pubkey_sec1: &[u8]) -> Vec<u8> {
-        fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
-            let mut out = vec![tag];
-            if value.len() < 0x80 {
-                out.push(u8::try_from(value.len()).unwrap());
-            } else if value.len() < 0x100 {
-                out.push(0x81);
-                out.push(u8::try_from(value.len()).unwrap());
-            } else {
-                out.push(0x82);
-                out.push(u8::try_from(value.len() >> 8).unwrap());
-                out.push(u8::try_from(value.len() & 0xff).unwrap());
+    /// What GitHub returned on 2026-12-23 for the commit behind
+    /// actions/attest-build-provenance v4.2.2, without its timestamp and
+    /// download link.
+    const RELEASE: &str = include_str!("../../tests/fixtures/attestations/github_release.json");
+    const RELEASE_SHA: &str = "4d101475d8b20a2381f78447822ac1eab6504dd8";
+
+    #[test]
+    fn a_release_attestation_is_recognized_but_is_not_slsa() {
+        let verify = |sha| {
+            verify_attestation_response(RELEASE, sha, "actions", "attest-build-provenance").unwrap()
+        };
+        assert_eq!(
+            verify(RELEASE_SHA),
+            AttestationVerdict::ReleaseOnly {
+                tag: Some("v4.2.2".into())
             }
-            out.extend_from_slice(value);
-            out
-        }
-        fn seq(children: &[&[u8]]) -> Vec<u8> {
-            let inner: Vec<u8> = children.iter().flat_map(|c| c.iter().copied()).collect();
-            tlv(0x30, &inner)
-        }
-        fn rdn_cn(cn: &str) -> Vec<u8> {
-            let oid = tlv(0x06, &[0x55, 0x04, 0x03]);
-            let value = tlv(0x13, cn.as_bytes());
-            let attr = seq(&[&oid, &value]);
-            let rdn = tlv(0x31, &attr);
-            seq(&[&rdn])
-        }
+        );
+        assert!(matches!(
+            verify(SHA),
+            AttestationVerdict::SubjectMismatch { .. }
+        ));
+    }
 
-        let issuer = rdn_cn("sigstore-intermediate");
-        let subject = rdn_cn("placeholder");
-        let utc1 = tlv(0x17, b"250101000000Z");
-        let utc2 = tlv(0x17, b"260101000000Z");
-        let validity = seq(&[&utc1, &utc2]);
-
-        // SPKI with the real pubkey: BIT STRING of the 65-byte point prefixed
-        // with unused-bits byte 0x00.
-        let alg_oid = tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]); // ecPublicKey
-        let alg_params = tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]); // P-256
-        let alg = seq(&[&alg_oid, &alg_params]);
-        let mut bit_string_bytes = vec![0_u8];
-        bit_string_bytes.extend_from_slice(pubkey_sec1);
-        let bitstr = tlv(0x03, &bit_string_bytes);
-        let spki = seq(&[&alg, &bitstr]);
-
-        let san_uri = "https://github.com/a/b/.github/workflows/x.yml@refs/heads/main";
-        let uri_name = tlv(0x86, san_uri.as_bytes());
-        let general_names = seq(&[&uri_name]);
-        let octet = tlv(0x04, &general_names);
-        let san_oid = tlv(0x06, &[0x55, 0x1D, 0x11]);
-        let san_ext = seq(&[&san_oid, &octet]);
-        let exts = seq(&[&san_ext]);
-        let exts_wrapper = tlv(0xA3, &exts);
-
-        let version = tlv(0xA0, &tlv(0x02, &[0x02]));
-        let serial = tlv(0x02, &[0x01]);
-        let sig_alg = seq(&[&alg_oid, &alg_params]);
-        let tbs = seq(&[
-            &version,
-            &serial,
-            &sig_alg,
-            &issuer,
-            &validity,
-            &subject,
-            &spki,
-            &exts_wrapper,
-        ]);
-        let outer_sig_alg = seq(&[&alg_oid, &alg_params]);
-        let outer_sig_value = tlv(0x03, &[0x00, 0xAA]);
-        seq(&[&tbs, &outer_sig_alg, &outer_sig_value])
+    #[test]
+    fn verifies_the_signature_of_a_real_bundle() {
+        let doc = parse_json_doc(RELEASE).unwrap();
+        let attestations = field(doc.as_hash().unwrap(), "attestations").unwrap();
+        let first = attestations.as_vec().unwrap()[0].as_hash().unwrap();
+        let bundle = field(first, "bundle").and_then(Yaml::as_hash).unwrap();
+        assert!(matches!(
+            verify_dsse_signature(bundle),
+            DsseResult::Verified
+        ));
+        // Signed by GitHub's own CA, not by Sigstore's.
+        assert_eq!(
+            sigstore::verify_chain_to(sigstore::fulcio_intermediate(), bundle),
+            sigstore::ChainVerdict::IssuerMismatch
+        );
     }
 
     #[test]
@@ -954,9 +1008,13 @@ mod tests {
           "predicate": {}
         }"#;
         let body = envelope_around(stmt);
-        let verdict =
-            verify_attestation_response(&body, "abcdef0000000000000000000000000000000000", "a", "b")
-                .unwrap();
+        let verdict = verify_attestation_response(
+            &body,
+            "abcdef0000000000000000000000000000000000",
+            "a",
+            "b",
+        )
+        .unwrap();
         assert!(matches!(
             verdict,
             AttestationVerdict::UnknownPredicate { .. }

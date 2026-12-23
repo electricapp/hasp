@@ -10,13 +10,14 @@
 - Mutable refs get suggested pin replacements with resolved SHAs
 
 ## Commit provenance (`--paranoid`)
-- Commit is reachable from the repo's default branch (catches orphaned fork commits)
+- Commit is reachable from the repo's default branch (catches orphaned fork commits). When the pin's `# vX.Y.Z` comment is confirmed by the repo's own tag, a commit off the default branch is MED, not HIGH: only the repo can create that tag, so it is a release branch and not a stray fork commit
 - Commit has a verified signature (catches unsigned/unattributed code)
 - Policy-driven cooling-off periods for newly-pushed SHAs (`--min-sha-age 48h`)
 - Stricter cooling-off periods for security / auth / deploy / publish actions (`--security-action-min-sha-age 30d`)
 - Very fresh pinned commits from non-trusted publishers are flagged
 - **Tag mutability detection**: retroactively-created tags on old commits flagged (tagger.date vs commit date)
 - Recently-created / low-reputation action repositories are flagged
+- A check GitHub could not answer (outage, rate limit, hasp's own limit of 300 API calls per run) is reported as "Could not check", at the level of the check. It never counts as a pass
 
 ## Static audit (`--paranoid`)
 - `${{ }}` expression injection in `run:` blocks (CRIT) and `with:` inputs (HIGH)
@@ -103,6 +104,10 @@ Findings (CRIT unless otherwise):
   Fulcio
 - **SubjectMismatch** — attestation's `subject.digest.sha1` does not
   bind to the pinned SHA
-- **UntrustedBuilder** — HIGH; builder.id is not a GitHub Actions runner
-- **UnknownPredicate** — MED; predicateType is not SLSA v0.2 or v1
-- **Missing** — MED (warn); no attestation exists for this SHA
+- **IdentityMismatch** — HIGH; the signing cert does not name a GitHub
+  Actions workflow of the action's own repository
+- **UntrustedBuilder** — HIGH; builder.id is neither a GitHub Actions runner
+  nor the workflow in the signing cert
+- **UnknownPredicate** — MED; predicateType is not SLSA v0.1, v0.2 or v1
+- **Missing** — MED (warn); no SLSA attestation exists for this SHA. GitHub's
+  own release attestations are mentioned but are not SLSA

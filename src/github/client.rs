@@ -3,12 +3,13 @@ use crate::token::{SecureToken, scrub_string};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest as _, Sha256};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{
-    Arc,
+    Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicU32, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ureq::config::Config;
 use ureq::http::{HeaderValue, Uri};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
@@ -16,12 +17,13 @@ use ureq::unversioned::transport::NextTimeout;
 use yaml_rust2::Yaml;
 
 use super::connector::pinned_agent;
-
+use super::failure::Failure;
 use super::json::{
     api_url, find_tag_in_parsed_list, key_author, key_commit, key_committer, key_date, key_status,
     key_verification, key_verified, parse_compare_response, parse_contents_body,
     parse_git_ref_target, parse_git_tag_info, parse_json_doc, parse_repo_info, yaml_field_cached,
 };
+use super::validate;
 
 // ─── Result types ────────────────────────────────────────────────────────────
 
@@ -33,16 +35,37 @@ pub(crate) struct RepoInfo {
     pub(crate) forks_count: Option<u64>,
 }
 
-impl RepoInfo {
-    pub(super) fn fallback() -> Self {
-        Self {
-            default_branch: "main".to_string(),
-            created_at: None,
-            stargazers_count: None,
-            forks_count: None,
+/// How the new commit of a comparison relates to the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompareStatus {
+    Ahead,
+    Behind,
+    Diverged,
+    Identical,
+}
+
+impl CompareStatus {
+    /// GitHub's own name for the status, also used on the wire between
+    /// hasp's processes.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Ahead => "ahead",
+            Self::Behind => "behind",
+            Self::Diverged => "diverged",
+            Self::Identical => "identical",
         }
     }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        [Self::Ahead, Self::Behind, Self::Diverged, Self::Identical]
+            .into_iter()
+            .find(|status| status.name() == name)
+    }
 }
+
+/// GitHub lists at most this many files in a comparison, so a count that
+/// reaches it means "this many or more".
+pub(crate) const COMPARE_FILE_LIMIT: u32 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompareResult {
@@ -50,13 +73,16 @@ pub(crate) struct CompareResult {
     pub(crate) repo: String,
     pub(crate) old_sha: String,
     pub(crate) new_sha: String,
+    pub(crate) status: CompareStatus,
     pub(crate) ahead_by: u32,
+    pub(crate) behind_by: u32,
     pub(crate) files_changed: u32,
+    /// First lines of the oldest few of the `ahead_by` commits.
     pub(crate) commit_summaries: Vec<String>,
     pub(crate) html_url: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReachabilityStatus {
     /// Commit is an ancestor of the default branch
     Reachable,
@@ -64,13 +90,20 @@ pub(crate) enum ReachabilityStatus {
     Ahead,
     /// Commit history has diverged — possible orphaned fork commit
     Diverged,
-    /// Commit not reachable at all (404 from compare API)
+    /// No common history with the default branch (404 from compare API)
     Unreachable,
 }
 
+/// Read-only questions about GitHub repositories.
+///
+/// An `Err` always means "could not find out", never "no": its outermost
+/// message is that of a [`Failure`].
 pub(crate) trait Api {
-    fn verify_commit(&self, owner: &str, repo: &str, sha: &str) -> Result<bool>;
+    /// Existence, signature and date of a commit.
+    fn get_commit_signals(&self, owner: &str, repo: &str, sha: &str) -> Result<CommitSignals>;
     fn resolve_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<Option<String>>;
+    /// Best-effort label for a commit whose version comment is already known to
+    /// be wrong, so failing to find one hides nothing.
     fn find_tag_for_sha(&self, owner: &str, repo: &str, sha: &str) -> Option<String>;
     fn get_repo_info(&self, owner: &str, repo: &str) -> Result<RepoInfo>;
     fn is_commit_reachable(
@@ -80,8 +113,7 @@ pub(crate) trait Api {
         sha: &str,
         default_branch: &str,
     ) -> Result<ReachabilityStatus>;
-    fn is_commit_signed(&self, owner: &str, repo: &str, sha: &str) -> Result<bool>;
-    fn get_commit_date(&self, owner: &str, repo: &str, sha: &str) -> Result<Option<String>>;
+    /// When an annotated tag was made. `None` for a lightweight or missing tag.
     fn get_tag_creation_date(&self, owner: &str, repo: &str, tag: &str) -> Result<Option<String>>;
     fn get_action_yml(
         &self,
@@ -97,39 +129,18 @@ pub(crate) trait Api {
         base: &str,
         head: &str,
     ) -> Result<CompareResult>;
-    /// Fetch the raw attestation response body from GitHub for `{owner}/{repo}@{sha}`.
-    /// Returns `Ok(None)` when no attestations exist (404). Called rarely — only
-    /// when the SLSA audit is enabled — so it's acceptable to pay a full round-trip.
-    ///
-    /// Default impl returns `Ok(None)` so existing test mocks don't need updating.
-    fn get_attestation(&self, _owner: &str, _repo: &str, _sha: &str) -> Result<Option<String>> {
-        Ok(None)
-    }
-
-    /// Combined commit-existence + signing + authored-date lookup. The real
-    /// `Client` impl hits `/commits/{sha}` once and parses all three fields
-    /// from the same response. Default impl falls back to the existing trio
-    /// of calls so test mocks keep working unchanged.
-    fn get_commit_signals(&self, owner: &str, repo: &str, sha: &str) -> Result<CommitSignals> {
-        let exists = self.verify_commit(owner, repo, sha)?;
-        if !exists {
-            return Ok(CommitSignals::missing());
-        }
-        let signed = self.is_commit_signed(owner, repo, sha)?;
-        let authored_date = self.get_commit_date(owner, repo, sha)?;
-        Ok(CommitSignals {
-            exists,
-            signed,
-            authored_date,
-        })
-    }
+    /// Raw attestation listing for a commit, or `None` when there is none.
+    fn get_attestation(&self, owner: &str, repo: &str, sha: &str) -> Result<Option<String>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommitSignals {
     pub(crate) exists: bool,
     pub(crate) signed: bool,
-    pub(crate) authored_date: Option<String>,
+    /// The later of the author and committer dates. A rebase or cherry-pick
+    /// keeps the old author date, so that alone would make a new commit look
+    /// old. Both are set by whoever makes the commit and can be forged.
+    pub(crate) commit_date: Option<String>,
 }
 
 impl CommitSignals {
@@ -137,22 +148,20 @@ impl CommitSignals {
         Self {
             exists: false,
             signed: false,
-            authored_date: None,
+            commit_date: None,
         }
     }
 }
 
 // ─── Internal types ──────────────────────────────────────────────────────────
 
-#[derive(Clone)]
-pub(super) struct CommitMetadata {
-    pub(super) verified: bool,
-    pub(super) authored_date: Option<String>,
+pub(super) struct GitObject {
+    pub(super) kind: String,
+    pub(super) sha: String,
 }
 
-#[derive(Clone)]
 pub(super) struct AnnotatedTagInfo {
-    pub(super) object_sha: String,
+    pub(super) object: GitObject,
     pub(super) tagger_date: Option<String>,
 }
 
@@ -519,11 +528,54 @@ fn header(resp: &Response, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What a GET established for the rest of the run.
+#[derive(Clone)]
+enum Answer {
+    Found(Arc<str>),
+    Missing,
+}
+
+/// One URL's cache slot. Its lock is held while the request is in flight, so
+/// workers that want the same URL wait for one request instead of sending more.
+type Slot = Arc<Mutex<Option<std::result::Result<Answer, Failure>>>>;
+
+/// How often a request is repeated after a failure that may be temporary.
+const MAX_RETRIES: u32 = 2;
+const RETRY_BACKOFF: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
+
+/// Bodies above this size are not kept. The URLs that are asked for twice
+/// (commits, tags, repositories) answer with far less.
+const MAX_CACHED_BODY_BYTES: usize = 256 * 1024;
+
+const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+/// Comparisons embed the diffs of up to 300 files.
+const MAX_COMPARE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ATTESTATION_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Summaries kept per comparison, and the longest one kept. Commit subjects are
+/// written by the upstream author and have no length limit of their own.
+const MAX_COMPARE_SUMMARIES: usize = 10;
+const MAX_SUMMARY_BYTES: usize = 200;
+
+/// A tag may point to another tag. Real ones do so once at most.
+const MAX_TAG_DEPTH: usize = 5;
+
+/// The most requests a single [`Api`] call can make: a tag ref plus
+/// [`MAX_TAG_DEPTH`] tag objects.
+pub(crate) const MAX_REQUESTS_PER_CALL: u32 = 6;
+
 pub(crate) struct Client {
     agent: ureq::Agent,
-    token: SecureToken,
-    call_count: Option<Arc<AtomicU32>>,
+    /// `SecureToken` unmasks into a buffer it owns, so workers take turns.
+    token: Mutex<SecureToken>,
+    call_count: Arc<AtomicU32>,
     max_calls: u32,
+    timeout: Duration,
+    cache: Mutex<HashMap<String, Slot>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Default per-request network timeout in seconds, used when the caller does
@@ -548,7 +600,7 @@ impl Client {
     /// `Date` and rate-limit headers. Does not consume the call budget.
     pub(crate) fn probe(&self) -> Result<Probe> {
         let url = api_url("rate_limit");
-        match self.send(&url) {
+        match self.send(&url, self.timeout) {
             Ok(resp) => {
                 let probe = Probe {
                     status: resp.status().as_u16(),
@@ -556,7 +608,7 @@ impl Client {
                     rate_remaining: header(&resp, "X-RateLimit-Remaining"),
                 };
                 // Drain the body so the connection can be reused.
-                let _ = Self::read_body(resp);
+                let _ = read_body(resp, MAX_ERROR_BODY_BYTES);
                 Ok(probe)
             }
             Err(CallError::Status(status, resp)) => Ok(Probe {
@@ -575,45 +627,39 @@ impl Client {
         max_calls: u32,
         timeout_secs: u64,
     ) -> Result<Self> {
-        Self::new_inner(
-            token,
-            resolved_addrs,
-            Some(call_count),
-            max_calls,
-            timeout_secs,
-        )
-    }
-
-    fn new_inner(
-        token: SecureToken,
-        resolved_addrs: &[SocketAddr],
-        call_count: Option<Arc<AtomicU32>>,
-        max_calls: u32,
-        timeout_secs: u64,
-    ) -> Result<Self> {
         if resolved_addrs.is_empty() {
             bail!("Cannot create GitHub client without pre-resolved addresses");
         }
-
-        let tls_config = create_github_pinned_tls_config()?;
-
         // Clamp to a sane floor; the CLI validates 1..=3600 but internal
         // callers pass a default, so never allow a zero (= no) timeout.
-        let timeout_secs = timeout_secs.clamp(1, 3600);
+        let timeout = Duration::from_secs(timeout_secs.clamp(1, 3600));
         let agent = pinned_agent(
-            tls_config,
+            create_github_pinned_tls_config()?,
             PinnedResolver {
                 addrs: resolved_addrs.to_vec(),
             },
-            Duration::from_secs(timeout_secs),
+            timeout,
         );
+        Ok(Self::with_agent(
+            agent, token, call_count, max_calls, timeout,
+        ))
+    }
 
-        Ok(Self {
+    fn with_agent(
+        agent: ureq::Agent,
+        token: SecureToken,
+        call_count: Arc<AtomicU32>,
+        max_calls: u32,
+        timeout: Duration,
+    ) -> Self {
+        Self {
             agent,
-            token,
+            token: Mutex::new(token),
             call_count,
             max_calls,
-        })
+            timeout,
+            cache: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Check the token's OAuth scopes by calling the free `/rate_limit` endpoint.
@@ -649,7 +695,7 @@ impl Client {
         ];
 
         let url = api_url("rate_limit");
-        let Ok(resp) = self.send(&url) else {
+        let Ok(resp) = self.send(&url, self.timeout) else {
             return Vec::new(); // silently skip on any error
         };
 
@@ -657,7 +703,7 @@ impl Client {
         let scopes_header = header(&resp, "X-OAuth-Scopes");
 
         // Consume the response body so the connection can be reused / closed.
-        let _ = Self::read_body(resp);
+        let _ = read_body(resp, MAX_ERROR_BODY_BYTES);
 
         let mut warnings = Vec::new();
 
@@ -698,30 +744,90 @@ impl Client {
         warnings
     }
 
+    /// Take one call from the budget. Exact under concurrency: the counter
+    /// never passes the limit.
     fn consume_call_budget(&self) -> Result<()> {
-        let Some(call_count) = &self.call_count else {
-            return Ok(());
+        self.call_count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used < self.max_calls).then_some(used + 1)
+            })
+            .map(|_| ())
+            .map_err(|_| format!("limit is {} calls", self.max_calls))
+            .context(Failure::Budget)
+    }
+
+    /// GET `url`, answering repeats from this run's cache. `missing` lists the
+    /// statuses that mean "there is no such thing" and give `None`.
+    ///
+    /// Failures are remembered too: they have already been retried, and every
+    /// ref that depends on the same URL should get the same verdict.
+    #[allow(clippy::significant_drop_tightening)] // the slot stays locked during the request
+    fn get(&self, url: &str, missing: &[u16], limit: u64) -> Result<Option<Arc<str>>> {
+        let slot = Arc::clone(lock(&self.cache).entry(url.to_string()).or_default());
+        let mut slot = lock(&slot);
+        let answer = match &*slot {
+            Some(Ok(answer)) => answer.clone(),
+            Some(Err(failure)) => bail!("{failure}"),
+            None => match self.fetch(url, missing, limit) {
+                Ok(answer) => {
+                    if !matches!(&answer, Answer::Found(body) if body.len() > MAX_CACHED_BODY_BYTES)
+                    {
+                        *slot = Some(Ok(answer.clone()));
+                    }
+                    answer
+                }
+                Err(err) => {
+                    *slot = Some(Err(Failure::of(&err).unwrap_or(Failure::Unavailable)));
+                    return Err(err);
+                }
+            },
         };
+        Ok(match answer {
+            Answer::Found(body) => Some(body),
+            Answer::Missing => None,
+        })
+    }
 
-        let previous = call_count.fetch_add(1, Ordering::Relaxed);
-        if previous >= self.max_calls {
-            bail!(
-                "GitHub API call limit exceeded for this run (limit: {})",
-                self.max_calls
-            );
+    /// GET a document that has to exist.
+    fn get_existing(&self, url: &str, limit: u64) -> Result<Arc<str>> {
+        self.get(url, &[], limit)?.context(Failure::Unavailable)
+    }
+
+    /// Send a request, repeating it after temporary failures. All attempts and
+    /// the waits between them share one `--timeout`.
+    fn fetch(&self, url: &str, missing: &[u16], limit: u64) -> Result<Answer> {
+        let deadline = Instant::now() + self.timeout;
+        let mut backoff = RETRY_BACKOFF;
+        let mut retries_left = MAX_RETRIES;
+        loop {
+            self.consume_call_budget()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let failed = match self.send(url, remaining).and_then(|resp| {
+                let body = read_body(resp, limit).map_err(CallError::Transport)?;
+                Ok(Answer::Found(body.into()))
+            }) {
+                Ok(answer) => return Ok(answer),
+                Err(CallError::Status(status, resp)) if missing.contains(&status) => {
+                    // Read the rest so the connection can be reused.
+                    let _ = read_body(*resp, MAX_ERROR_BODY_BYTES);
+                    return Ok(Answer::Missing);
+                }
+                Err(err) => err.classify(url),
+            };
+            let wait = failed.retry_after.unwrap_or(backoff);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !failed.temporary || retries_left == 0 || wait >= remaining {
+                return Err(failed.detail).context(failed.failure);
+            }
+            std::thread::sleep(wait);
+            retries_left -= 1;
+            backoff *= 3;
         }
-        Ok(())
     }
 
-    /// Send an authenticated GET that counts against the call budget.
-    fn get(&self, url: &str) -> Result<std::result::Result<Response, CallError>> {
-        self.consume_call_budget()?;
-        Ok(self.send(url))
-    }
-
-    /// Send an authenticated GET without touching the call budget.
-    fn send(&self, url: &str) -> std::result::Result<Response, CallError> {
-        let auth = self.token.with_unmasked(|plain| {
+    /// Send one authenticated GET without touching the call budget.
+    fn send(&self, url: &str, timeout: Duration) -> std::result::Result<Response, CallError> {
+        let auth = lock(&self.token).with_unmasked(|plain| {
             let mut auth_header = format!("Bearer {plain}");
             let value = HeaderValue::from_str(&auth_header);
             scrub_string(&mut auth_header);
@@ -734,6 +840,10 @@ impl Client {
         let resp = self
             .agent
             .get(url)
+            .config()
+            // Zero would mean "no timeout".
+            .timeout_global(Some(timeout.max(Duration::from_millis(1))))
+            .build()
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", concat!("hasp/", env!("CARGO_PKG_VERSION")))
@@ -747,63 +857,176 @@ impl Client {
         }
     }
 
-    /// Read an API response body with a 2 MiB cap to prevent OOM from
-    /// oversized or malicious responses. An oversized body is an error: a
-    /// silently truncated one could still parse as a different document.
-    fn read_body(resp: Response) -> Result<String> {
-        const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
-        resp.into_body()
-            .into_with_config()
-            .limit(MAX_RESPONSE_BYTES)
-            .read_to_string()
-            .context("Failed to read GitHub API response body")
-    }
-
-    pub(crate) fn verify_commit(&self, owner: &str, repo: &str, sha: &str) -> Result<bool> {
-        Ok(self.get_commit_metadata(owner, repo, sha)?.is_some())
-    }
-
-    /// Resolve a tag to the commit SHA it currently points to.
-    pub(crate) fn resolve_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<Option<String>> {
+    /// The object a tag finally points to, and when the tag itself was made if
+    /// it is annotated. `None` when the tag does not exist.
+    fn tag_target(
+        &self,
+        owner: &str,
+        repo: &str,
+        tag: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        validate::component(owner)?;
+        validate::component(repo)?;
+        validate::git_ref(tag)?;
+        let tag = validate::encode_ref(tag);
         let url = api_url(&format!("repos/{owner}/{repo}/git/ref/tags/{tag}"));
-
-        let body = match self.get(&url)? {
-            Ok(resp) => Self::read_body(resp)?,
-            Err(CallError::Status(404, _)) => return Ok(None),
-            Err(e) => bail!("GitHub API error resolving tag {tag}: {e}"),
+        let Some(body) = self.get(&url, &[404], MAX_RESPONSE_BYTES)? else {
+            return Ok(None);
         };
+        let mut object = parse_git_ref_target(&body).context(Failure::BadResponse)?;
+        let mut created = None;
+        for depth in 0..=MAX_TAG_DEPTH {
+            if object.kind != "tag" {
+                return Ok(Some((object.sha, created)));
+            }
+            if depth == MAX_TAG_DEPTH {
+                break;
+            }
+            validate::sha(&object.sha)?;
+            let url = api_url(&format!("repos/{owner}/{repo}/git/tags/{}", object.sha));
+            let body = self.get_existing(&url, MAX_RESPONSE_BYTES)?;
+            let info = parse_git_tag_info(&body).context(Failure::BadResponse)?;
+            if depth == 0 {
+                created = info.tagger_date;
+            }
+            object = info.object;
+        }
+        Err("tags nested too deeply").context(Failure::BadResponse)
+    }
+}
 
-        let (obj_type, sha) = parse_git_ref_target(&body)?;
+const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
 
-        // Annotated tags point to a tag object, not directly to a commit
-        let commit_sha = if obj_type == "tag" {
-            self.deref_annotated_tag(owner, repo, &sha)?
-        } else {
-            sha
+/// Read a body. One over `limit` is an error: a silently truncated body could
+/// still parse, as a different document.
+fn read_body(resp: Response, limit: u64) -> std::result::Result<String, ureq::Error> {
+    resp.into_body()
+        .into_with_config()
+        .limit(limit)
+        .read_to_string()
+}
+
+struct Failed {
+    failure: Failure,
+    detail: String,
+    temporary: bool,
+    retry_after: Option<Duration>,
+}
+
+impl CallError {
+    fn classify(self, url: &str) -> Failed {
+        let (status, resp) = match self {
+            Self::Status(status, resp) => (status, resp),
+            Self::Transport(err) => {
+                let too_large = matches!(err, ureq::Error::BodyExceedsLimit(_));
+                // Refusals by hasp's own resolver and certificate checks arrive
+                // as I/O errors as well, and repeating those is pointless.
+                let temporary = if let ureq::Error::Io(io) = &err {
+                    !matches!(
+                        io.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidData
+                    )
+                } else {
+                    matches!(
+                        err,
+                        ureq::Error::ConnectionFailed | ureq::Error::Protocol(_)
+                    )
+                };
+                return Failed {
+                    failure: if too_large {
+                        Failure::TooLarge
+                    } else {
+                        Failure::Unavailable
+                    },
+                    detail: format!("{url}: {err}"),
+                    temporary,
+                    retry_after: None,
+                };
+            }
         };
+        let retry_after = header(&resp, "retry-after")
+            .and_then(|value| value.trim().parse().ok())
+            .map(Duration::from_secs);
+        let quota_used_up = header(&resp, "x-ratelimit-remaining").as_deref() == Some("0");
+        let body = read_body(*resp, MAX_ERROR_BODY_BYTES).unwrap_or_default();
+        let failure = match status {
+            401 => Failure::Auth,
+            429 => Failure::RateLimited,
+            403 if quota_used_up || retry_after.is_some() || body.contains("rate limit") => {
+                Failure::RateLimited
+            }
+            403 => Failure::Forbidden,
+            _ => Failure::Unavailable,
+        };
+        let excerpt: String = body.chars().take(200).collect();
+        Failed {
+            failure,
+            detail: format!("{url}: status {status}: {}", excerpt.escape_debug()),
+            // An exhausted hourly quota outlasts any wait worth making, unless
+            // GitHub says how long to wait.
+            temporary: status >= 500
+                || retry_after.is_some()
+                || (failure == Failure::RateLimited && !quota_used_up),
+            retry_after,
+        }
+    }
+}
 
-        Ok(Some(commit_sha))
+impl Api for Client {
+    fn get_commit_signals(&self, owner: &str, repo: &str, sha: &str) -> Result<CommitSignals> {
+        validate::component(owner)?;
+        validate::component(repo)?;
+        validate::sha(sha)?;
+        // `per_page` applies to the commit's file list, which is not needed.
+        let url = api_url(&format!("repos/{owner}/{repo}/commits/{sha}?per_page=1"));
+        // 404 when the repository has no such commit, and 422 ("No commit found
+        // for SHA") for some 40-hex strings: both mean a phantom SHA.
+        let Some(body) = self.get(&url, &[404, 422], MAX_RESPONSE_BYTES)? else {
+            return Ok(CommitSignals::missing());
+        };
+        let doc = parse_json_doc(&body).context(Failure::BadResponse)?;
+        let commit = yaml_field_cached(&doc, key_commit())
+            .context("response has no commit")
+            .context(Failure::BadResponse)?;
+        let date = |who| {
+            yaml_field_cached(commit, who)
+                .and_then(|person| yaml_field_cached(person, key_date()))
+                .and_then(Yaml::as_str)
+        };
+        Ok(CommitSignals {
+            exists: true,
+            signed: yaml_field_cached(commit, key_verification())
+                .and_then(|v| yaml_field_cached(v, key_verified()))
+                .and_then(Yaml::as_bool)
+                .context("response has no verification result")
+                .context(Failure::BadResponse)?,
+            // GitHub sends both in the same UTC format, so the later date is
+            // also the greater string.
+            commit_date: date(key_author())
+                .max(date(key_committer()))
+                .map(str::to_string),
+        })
     }
 
-    /// Find which tag (if any) points to a given commit SHA.
-    /// Fetches up to 3 pages of tags (300 total) — best-effort, not exhaustive.
-    pub(crate) fn find_tag_for_sha(&self, owner: &str, repo: &str, sha: &str) -> Option<String> {
+    fn resolve_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<Option<String>> {
+        Ok(self.tag_target(owner, repo, tag)?.map(|(sha, _)| sha))
+    }
+
+    /// Looks through the first 300 tags.
+    fn find_tag_for_sha(&self, owner: &str, repo: &str, sha: &str) -> Option<String> {
+        validate::component(owner).ok()?;
+        validate::component(repo).ok()?;
+        validate::sha(sha).ok()?;
         for page in 1..=3 {
             let url = api_url(&format!(
                 "repos/{owner}/{repo}/tags?per_page=100&page={page}"
             ));
-            let body = match self.get(&url).ok()? {
-                Ok(resp) => Self::read_body(resp).ok()?,
-                Err(_) => return None,
-            };
+            let body = self.get_existing(&url, MAX_RESPONSE_BYTES).ok()?;
             let doc = parse_json_doc(&body).ok()?;
-            let arr = doc.as_vec()?;
-            let count = arr.len();
             if let Some(tag) = find_tag_in_parsed_list(&doc, sha) {
                 return Some(tag);
             }
-            // If we got fewer than 100 results, there are no more pages
-            if count < 100 {
+            if doc.as_vec()?.len() < 100 {
                 break;
             }
         }
@@ -811,16 +1034,14 @@ impl Client {
     }
 
     fn get_repo_info(&self, owner: &str, repo: &str) -> Result<RepoInfo> {
+        validate::component(owner)?;
+        validate::component(repo)?;
         let url = api_url(&format!("repos/{owner}/{repo}"));
-        let body = match self.get(&url)? {
-            Ok(resp) => Self::read_body(resp)?,
-            Err(e) => bail!("GitHub API error fetching repo info: {e}"),
-        };
-        parse_repo_info(&body)
+        let body = self.get_existing(&url, MAX_RESPONSE_BYTES)?;
+        parse_repo_info(&body).context(Failure::BadResponse)
     }
 
-    /// Check whether a commit is reachable from the default branch.
-    /// Uses the compare API: status "behind" or "identical" means reachable.
+    /// Uses the compare API: "behind" or "identical" means reachable.
     fn is_commit_reachable(
         &self,
         owner: &str,
@@ -828,59 +1049,34 @@ impl Client {
         sha: &str,
         default_branch: &str,
     ) -> Result<ReachabilityStatus> {
+        validate::component(owner)?;
+        validate::component(repo)?;
+        validate::sha(sha)?;
+        validate::git_ref(default_branch)?;
+        let branch = validate::encode_ref(default_branch);
         let url = api_url(&format!(
-            "repos/{owner}/{repo}/compare/{default_branch}...{sha}"
+            "repos/{owner}/{repo}/compare/{branch}...{sha}?per_page=1"
         ));
-        let body = match self.get(&url)? {
-            Ok(resp) => Self::read_body(resp)?,
-            Err(CallError::Status(404, _)) => return Ok(ReachabilityStatus::Unreachable),
-            Err(e) => bail!("GitHub API error checking reachability: {e}"),
+        let Some(body) = self.get(&url, &[404], MAX_COMPARE_BYTES)? else {
+            return Ok(ReachabilityStatus::Unreachable);
         };
-        let doc = parse_json_doc(&body)?;
-        let status = yaml_field_cached(&doc, key_status())
+        let doc = parse_json_doc(&body).context(Failure::BadResponse)?;
+        match yaml_field_cached(&doc, key_status())
             .and_then(Yaml::as_str)
-            .unwrap_or("unknown");
-        match status {
-            "behind" | "identical" => Ok(ReachabilityStatus::Reachable),
-            "ahead" => Ok(ReachabilityStatus::Ahead),
-            "diverged" => Ok(ReachabilityStatus::Diverged),
-            _ => Ok(ReachabilityStatus::Unreachable),
+            .and_then(CompareStatus::from_name)
+            .context("response has no known status")
+            .context(Failure::BadResponse)?
+        {
+            CompareStatus::Behind | CompareStatus::Identical => Ok(ReachabilityStatus::Reachable),
+            CompareStatus::Ahead => Ok(ReachabilityStatus::Ahead),
+            CompareStatus::Diverged => Ok(ReachabilityStatus::Diverged),
         }
-    }
-
-    /// Check if a commit has a verified (signed) signature.
-    fn is_commit_signed(&self, owner: &str, repo: &str, sha: &str) -> Result<bool> {
-        Ok(self
-            .get_commit_metadata(owner, repo, sha)?
-            .is_some_and(|meta| meta.verified))
-    }
-
-    fn get_commit_date(&self, owner: &str, repo: &str, sha: &str) -> Result<Option<String>> {
-        Ok(self
-            .get_commit_metadata(owner, repo, sha)?
-            .and_then(|meta| meta.authored_date))
-    }
-
-    fn deref_annotated_tag(&self, owner: &str, repo: &str, tag_sha: &str) -> Result<String> {
-        Ok(self
-            .get_annotated_tag_info(owner, repo, tag_sha)?
-            .object_sha)
     }
 
     fn get_tag_creation_date(&self, owner: &str, repo: &str, tag: &str) -> Result<Option<String>> {
-        let url = api_url(&format!("repos/{owner}/{repo}/git/ref/tags/{tag}"));
-        let body = match self.get(&url)? {
-            Ok(resp) => Self::read_body(resp)?,
-            Err(CallError::Status(404, _)) => return Ok(None),
-            Err(e) => bail!("GitHub API error resolving tag {tag}: {e}"),
-        };
-
-        let (obj_type, sha) = parse_git_ref_target(&body)?;
-        if obj_type != "tag" {
-            return Ok(None);
-        }
-
-        Ok(self.get_annotated_tag_info(owner, repo, &sha)?.tagger_date)
+        Ok(self
+            .tag_target(owner, repo, tag)?
+            .and_then(|(_, created)| created))
     }
 
     fn get_action_yml(
@@ -890,127 +1086,22 @@ impl Client {
         path: Option<&str>,
         sha: &str,
     ) -> Result<Option<String>> {
-        for file_name in ["action.yml", "action.yaml"] {
-            let full_path = path.map_or_else(
-                || file_name.to_string(),
-                |path| format!("{}/{file_name}", path.trim_matches('/')),
-            );
-
-            if let Some(contents) = self.fetch_contents_file(owner, repo, &full_path, sha)? {
-                return Ok(Some(contents));
+        validate::component(owner)?;
+        validate::component(repo)?;
+        validate::sha(sha)?;
+        if let Some(path) = path {
+            validate::action_path(path)?;
+        }
+        for name in ["action.yml", "action.yaml"] {
+            let file = path.map_or_else(|| name.to_string(), |path| format!("{path}/{name}"));
+            let url = api_url(&format!("repos/{owner}/{repo}/contents/{file}?ref={sha}"));
+            if let Some(body) = self.get(&url, &[404], MAX_RESPONSE_BYTES)? {
+                return parse_contents_body(&body)
+                    .context(Failure::BadResponse)
+                    .map(Some);
             }
         }
-
         Ok(None)
-    }
-
-    /// Fetch raw attestation envelope JSON from GitHub.
-    /// Uses a higher body cap than the default (256 KiB) because SLSA bundles
-    /// are multi-KB each and a repo may have several attestations per SHA.
-    pub(crate) fn get_attestation(
-        &self,
-        owner: &str,
-        repo: &str,
-        sha: &str,
-    ) -> Result<Option<String>> {
-        const MAX_ATTESTATION_BYTES: u64 = 1024 * 1024;
-        let url = api_url(&format!("repos/{owner}/{repo}/attestations/{sha}"));
-        let resp = match self.get(&url)? {
-            Ok(resp) => resp,
-            Err(CallError::Status(404, _)) => return Ok(None),
-            Err(e) => bail!("GitHub API error fetching attestation for {owner}/{repo}@{sha}: {e}"),
-        };
-        resp.into_body()
-            .into_with_config()
-            .limit(MAX_ATTESTATION_BYTES)
-            .read_to_string()
-            .context("Failed to read attestation response body")
-            .map(Some)
-    }
-
-    fn get_commit_metadata(
-        &self,
-        owner: &str,
-        repo: &str,
-        sha: &str,
-    ) -> Result<Option<CommitMetadata>> {
-        let url = api_url(&format!("repos/{owner}/{repo}/commits/{sha}"));
-        let body = match self.get(&url)? {
-            Ok(resp) => Self::read_body(resp)?,
-            // GitHub returns 404 when the repo exists but the SHA doesn't
-            // match any commit, and 422 ("No commit found for SHA") for
-            // 40-hex strings that aren't real commits. Treat both as
-            // "phantom SHA" so the caller can report it cleanly instead of
-            // hard-bailing on 422.
-            Err(CallError::Status(404 | 422, _)) => return Ok(None),
-            Err(CallError::Status(code @ (401 | 403), resp)) => {
-                let remaining = header(&resp, "x-ratelimit-remaining");
-                let body = Self::read_body(*resp).unwrap_or_default();
-                if remaining.as_deref() == Some("0") || body.contains("rate limit") {
-                    bail!("GitHub API rate limit exceeded ({code}) — try again later: {body}")
-                }
-                bail!("GitHub API authentication failed ({code}) — check your GITHUB_TOKEN: {body}")
-            }
-            Err(CallError::Status(429, resp)) => {
-                let body = Self::read_body(*resp).unwrap_or_default();
-                bail!("GitHub API rate limit exceeded (429) — try again later: {body}")
-            }
-            Err(e) => bail!("GitHub API error for {owner}/{repo}@{sha}: {e}"),
-        };
-
-        let doc = parse_json_doc(&body)?;
-        Ok(Some(CommitMetadata {
-            verified: yaml_field_cached(&doc, key_commit())
-                .and_then(|c| yaml_field_cached(c, key_verification()))
-                .and_then(|v| yaml_field_cached(v, key_verified()))
-                .and_then(Yaml::as_bool)
-                .unwrap_or(false),
-            authored_date: yaml_field_cached(&doc, key_commit())
-                .and_then(|c| yaml_field_cached(c, key_author()))
-                .and_then(|a| yaml_field_cached(a, key_date()))
-                .and_then(Yaml::as_str)
-                .or_else(|| {
-                    yaml_field_cached(&doc, key_commit())
-                        .and_then(|c| yaml_field_cached(c, key_committer()))
-                        .and_then(|c| yaml_field_cached(c, key_date()))
-                        .and_then(Yaml::as_str)
-                })
-                .map(str::to_string),
-        }))
-    }
-
-    fn get_annotated_tag_info(
-        &self,
-        owner: &str,
-        repo: &str,
-        tag_sha: &str,
-    ) -> Result<AnnotatedTagInfo> {
-        let url = api_url(&format!("repos/{owner}/{repo}/git/tags/{tag_sha}"));
-
-        let body = match self.get(&url)? {
-            Ok(resp) => Self::read_body(resp)?,
-            Err(e) => bail!("GitHub API error dereferencing tag: {e}"),
-        };
-
-        parse_git_tag_info(&body)
-    }
-
-    fn fetch_contents_file(
-        &self,
-        owner: &str,
-        repo: &str,
-        path: &str,
-        sha: &str,
-    ) -> Result<Option<String>> {
-        let url = api_url(&format!("repos/{owner}/{repo}/contents/{path}?ref={sha}"));
-
-        let body = match self.get(&url)? {
-            Ok(resp) => Self::read_body(resp)?,
-            Err(CallError::Status(404, _)) => return Ok(None),
-            Err(e) => bail!("GitHub API error fetching action metadata {path}: {e}"),
-        };
-
-        parse_contents_body(&body).map(Some)
     }
 
     fn compare_commits(
@@ -1020,194 +1111,48 @@ impl Client {
         base: &str,
         head: &str,
     ) -> Result<CompareResult> {
-        let url = api_url(&format!("repos/{owner}/{repo}/compare/{base}...{head}"));
-        let body = match self.get(&url)? {
-            Ok(resp) => Self::read_body(resp)?,
-            Err(e) => bail!("GitHub API error comparing {owner}/{repo} {base}..{head}: {e}"),
-        };
-        let mut result = parse_compare_response(&body)?;
+        validate::component(owner)?;
+        validate::component(repo)?;
+        validate::sha(base)?;
+        validate::sha(head)?;
+        let url = api_url(&format!(
+            "repos/{owner}/{repo}/compare/{base}...{head}?per_page={MAX_COMPARE_SUMMARIES}"
+        ));
+        let body = self.get_existing(&url, MAX_COMPARE_BYTES)?;
+        let mut result = parse_compare_response(&body, MAX_COMPARE_SUMMARIES, MAX_SUMMARY_BYTES)
+            .context(Failure::BadResponse)?;
         result.owner = owner.to_string();
         result.repo = repo.to_string();
         result.old_sha = base.to_string();
         result.new_sha = head.to_string();
         Ok(result)
     }
-}
-
-fn validate_component(value: &str, label: &str) -> Result<()> {
-    if value.is_empty() || value.len() > 100 {
-        bail!("Invalid {label}: empty or too long");
-    }
-    if value.contains("..") {
-        bail!("Invalid {label}: contains path traversal");
-    }
-    if !value
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
-    {
-        bail!("Invalid {label}: contains disallowed characters");
-    }
-    Ok(())
-}
-
-/// Validate a multi-segment action path (e.g. `"subdir/nested-action"`).
-/// Matches the proxy-side `validate_action_path` logic.
-fn validate_action_path(value: &str) -> Result<()> {
-    if value.is_empty() || value.len() > 200 {
-        bail!("Invalid action path: expected 1..=200 characters");
-    }
-    if value.starts_with('/')
-        || value.ends_with('/')
-        || value.contains("..")
-        || value.contains('\\')
-    {
-        bail!("Invalid action path: unsafe path syntax");
-    }
-    if !value.split('/').all(|segment| {
-        !segment.is_empty()
-            && segment
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    }) {
-        bail!("Invalid action path: unexpected characters");
-    }
-    Ok(())
-}
-
-fn validate_sha_param(value: &str) -> Result<()> {
-    if value.len() != 40
-        || !value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        bail!("Invalid SHA: expected 40 lowercase hex characters");
-    }
-    Ok(())
-}
-
-impl Api for Client {
-    fn verify_commit(&self, owner: &str, repo: &str, sha: &str) -> Result<bool> {
-        validate_component(owner, "owner")?;
-        validate_component(repo, "repo")?;
-        validate_sha_param(sha)?;
-        Self::verify_commit(self, owner, repo, sha)
-    }
-
-    fn resolve_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<Option<String>> {
-        validate_component(owner, "owner")?;
-        validate_component(repo, "repo")?;
-        validate_component(tag, "tag")?;
-        Self::resolve_tag(self, owner, repo, tag)
-    }
-
-    fn find_tag_for_sha(&self, owner: &str, repo: &str, sha: &str) -> Option<String> {
-        validate_component(owner, "owner").ok()?;
-        validate_component(repo, "repo").ok()?;
-        validate_sha_param(sha).ok()?;
-        Self::find_tag_for_sha(self, owner, repo, sha)
-    }
-
-    fn get_repo_info(&self, owner: &str, repo: &str) -> Result<RepoInfo> {
-        validate_component(owner, "owner")?;
-        validate_component(repo, "repo")?;
-        Self::get_repo_info(self, owner, repo)
-    }
-
-    fn is_commit_reachable(
-        &self,
-        owner: &str,
-        repo: &str,
-        sha: &str,
-        default_branch: &str,
-    ) -> Result<ReachabilityStatus> {
-        validate_component(owner, "owner")?;
-        validate_component(repo, "repo")?;
-        validate_sha_param(sha)?;
-        validate_component(default_branch, "default_branch")?;
-        Self::is_commit_reachable(self, owner, repo, sha, default_branch)
-    }
-
-    fn is_commit_signed(&self, owner: &str, repo: &str, sha: &str) -> Result<bool> {
-        validate_component(owner, "owner")?;
-        validate_component(repo, "repo")?;
-        validate_sha_param(sha)?;
-        Self::is_commit_signed(self, owner, repo, sha)
-    }
-
-    fn get_commit_date(&self, owner: &str, repo: &str, sha: &str) -> Result<Option<String>> {
-        validate_component(owner, "owner")?;
-        validate_component(repo, "repo")?;
-        validate_sha_param(sha)?;
-        Self::get_commit_date(self, owner, repo, sha)
-    }
-
-    fn get_tag_creation_date(&self, owner: &str, repo: &str, tag: &str) -> Result<Option<String>> {
-        validate_component(owner, "owner")?;
-        validate_component(repo, "repo")?;
-        validate_component(tag, "tag")?;
-        Self::get_tag_creation_date(self, owner, repo, tag)
-    }
-
-    fn get_action_yml(
-        &self,
-        owner: &str,
-        repo: &str,
-        path: Option<&str>,
-        sha: &str,
-    ) -> Result<Option<String>> {
-        validate_component(owner, "owner")?;
-        validate_component(repo, "repo")?;
-        if let Some(p) = path {
-            validate_action_path(p)?;
-        }
-        validate_sha_param(sha)?;
-        Self::get_action_yml(self, owner, repo, path, sha)
-    }
-
-    fn compare_commits(
-        &self,
-        owner: &str,
-        repo: &str,
-        base: &str,
-        head: &str,
-    ) -> Result<CompareResult> {
-        validate_component(owner, "owner")?;
-        validate_component(repo, "repo")?;
-        validate_sha_param(base)?;
-        validate_sha_param(head)?;
-        Self::compare_commits(self, owner, repo, base, head)
-    }
 
     fn get_attestation(&self, owner: &str, repo: &str, sha: &str) -> Result<Option<String>> {
-        validate_component(owner, "owner")?;
-        validate_component(repo, "repo")?;
-        validate_sha_param(sha)?;
-        Self::get_attestation(self, owner, repo, sha)
-    }
-
-    /// One HTTP fetch against `/commits/{sha}` populates all three fields,
-    /// replacing the 3 separate hits that the default trait impl would do.
-    fn get_commit_signals(&self, owner: &str, repo: &str, sha: &str) -> Result<CommitSignals> {
-        validate_component(owner, "owner")?;
-        validate_component(repo, "repo")?;
-        validate_sha_param(sha)?;
-        let Some(meta) = Self::get_commit_metadata(self, owner, repo, sha)? else {
-            return Ok(CommitSignals::missing());
-        };
-        Ok(CommitSignals {
-            exists: true,
-            signed: meta.verified,
-            authored_date: meta.authored_date,
-        })
+        validate::component(owner)?;
+        validate::component(repo)?;
+        validate::sha(sha)?;
+        // The endpoint looks attestations up by subject digest, and for a commit
+        // that digest is its SHA-1. Without the prefix it finds nothing.
+        let url = api_url(&format!(
+            "repos/{owner}/{repo}/attestations/sha1:{sha}?per_page=100"
+        ));
+        Ok(self
+            .get(&url, &[404], MAX_ATTESTATION_BYTES)?
+            .map(|body| body.to_string()))
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::super::parallel::parallel_map;
     use super::super::testing::certs::{self, Key};
     use super::*;
     use rustls::pki_types::pem::PemObject as _;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn api_client_never_connects_to_another_host() {
@@ -1303,5 +1248,417 @@ mod tests {
         assert!(accepts(&pin(&intermediate)), "intermediate");
         assert!(accepts(&pin(&root)), "trust anchor");
         assert!(!accepts(&pin(&unrelated)), "unrelated certificate");
+    }
+
+    // ── Requests ──
+
+    struct Reply {
+        status: u16,
+        headers: &'static str,
+        body: String,
+    }
+
+    fn reply(status: u16, body: impl Into<String>) -> Reply {
+        Reply {
+            status,
+            headers: "",
+            body: body.into(),
+        }
+    }
+
+    /// An HTTP/1.1 server on loopback standing in for api.github.com.
+    struct FakeGitHub {
+        requests: Mutex<Vec<String>>,
+        connections: AtomicUsize,
+    }
+
+    impl FakeGitHub {
+        fn requests(&self) -> Vec<String> {
+            lock(&self.requests).clone()
+        }
+    }
+
+    /// `respond` gets the request path and how often it was requested before.
+    fn start(
+        max_calls: u32,
+        timeout: Duration,
+        respond: impl Fn(&str, usize) -> Reply + Send + Sync + 'static,
+    ) -> (Client, Arc<FakeGitHub>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let github = Arc::new(FakeGitHub {
+            requests: Mutex::new(Vec::new()),
+            connections: AtomicUsize::new(0),
+        });
+        let (server, respond) = (Arc::clone(&github), Arc::new(respond));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                server.connections.fetch_add(1, Ordering::Relaxed);
+                let (server, respond) = (Arc::clone(&server), Arc::clone(&respond));
+                std::thread::spawn(move || serve(&stream.unwrap(), &server, &*respond));
+            }
+        });
+
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_idle_connections_per_host(super::super::parallel::WORKERS)
+            .build();
+        let agent = ureq::Agent::with_parts(
+            config,
+            plain::Connector,
+            PinnedResolver { addrs: vec![addr] },
+        );
+        let path = std::env::temp_dir().join(format!("hasp-client-test-{}", addr.port()));
+        std::fs::write(&path, "token").unwrap();
+        let token = SecureToken::from_file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let count = Arc::new(AtomicU32::new(0));
+        (
+            Client::with_agent(agent, token, count, max_calls, timeout),
+            github,
+        )
+    }
+
+    fn serve(stream: &TcpStream, server: &FakeGitHub, respond: &dyn Fn(&str, usize) -> Reply) {
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                lines.push(line);
+            }
+            let path = lines[0].split(' ').nth(1).unwrap().to_string();
+            let earlier = {
+                let mut requests = lock(&server.requests);
+                let earlier = requests.iter().filter(|p| **p == path).count();
+                requests.push(path.clone());
+                earlier
+            };
+            let Reply {
+                status,
+                headers,
+                body,
+            } = respond(&path, earlier);
+            // Chunked, so that a body the client does not read to its end keeps
+            // the connection from being reused.
+            let _ = (&*stream).write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\n{headers}Transfer-Encoding: chunked\r\n\r\n\
+                     {:x}\r\n{body}\r\n0\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    }
+
+    /// ureq refuses `https` URLs over a transport that is not TLS, so this one
+    /// says it is.
+    mod plain {
+        use ureq::unversioned::transport::{
+            Buffers, ConnectionDetails, NextTimeout, TcpConnector, Transport,
+        };
+
+        #[derive(Debug)]
+        pub(super) struct Connector;
+
+        #[derive(Debug)]
+        pub(super) struct Plain(Box<dyn Transport>);
+
+        impl ureq::unversioned::transport::Connector<()> for Connector {
+            type Out = Plain;
+
+            fn connect(
+                &self,
+                details: &ConnectionDetails<'_>,
+                _chained: Option<()>,
+            ) -> Result<Option<Plain>, ureq::Error> {
+                let tcp = TcpConnector::default().connect(details, None::<()>)?;
+                Ok(tcp.map(|t| Plain(t.boxed())))
+            }
+        }
+
+        impl Transport for Plain {
+            fn buffers(&mut self) -> &mut dyn Buffers {
+                self.0.buffers()
+            }
+            fn transmit_output(
+                &mut self,
+                amount: usize,
+                timeout: NextTimeout,
+            ) -> Result<(), ureq::Error> {
+                self.0.transmit_output(amount, timeout)
+            }
+            fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+                self.0.await_input(timeout)
+            }
+            fn is_open(&mut self) -> bool {
+                self.0.is_open()
+            }
+            fn is_tls(&self) -> bool {
+                true
+            }
+        }
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const LONG: Duration = Duration::from_secs(10);
+
+    fn commit(author: &str, committer: &str) -> String {
+        format!(
+            r#"{{"commit": {{"author": {{"date": "{author}"}}, "committer": {{"date": "{committer}"}},
+                "verification": {{"verified": true}}}}}}"#
+        )
+    }
+
+    fn failure<T: std::fmt::Debug>(result: Result<T>) -> Option<Failure> {
+        Failure::of(&result.unwrap_err())
+    }
+
+    #[test]
+    fn commit_date_is_the_later_of_the_two() {
+        let (old, new) = ("2020-01-01T00:00:00Z", "2026-01-01T00:00:00Z");
+        for (author, committer) in [(old, new), (new, old)] {
+            let (client, _) = start(9, LONG, move |_, _| reply(200, commit(author, committer)));
+            let signals = client.get_commit_signals("a", "b", SHA).unwrap();
+            assert_eq!(signals.commit_date.as_deref(), Some(new));
+        }
+    }
+
+    #[test]
+    fn only_not_found_answers_mean_not_found() {
+        for (status, headers, expected) in [
+            (404, "", None),
+            (422, "", None),
+            (401, "", Some(Failure::Auth)),
+            (403, "", Some(Failure::Forbidden)),
+            (
+                403,
+                "x-ratelimit-remaining: 0\r\n",
+                Some(Failure::RateLimited),
+            ),
+            (429, "", Some(Failure::RateLimited)),
+            (500, "", Some(Failure::Unavailable)),
+            (301, "", Some(Failure::Unavailable)),
+        ] {
+            let (client, _) = start(9, LONG, move |_, _| Reply {
+                status,
+                headers,
+                body: "{}".into(),
+            });
+            match client.get_commit_signals("a", "b", SHA) {
+                Ok(signals) => assert_eq!((signals.exists, expected), (false, None), "{status}"),
+                Err(err) => assert_eq!(Failure::of(&err), expected, "{status}"),
+            }
+        }
+    }
+
+    #[test]
+    fn temporary_failures_are_retried_within_the_budget() {
+        let flaky = |fail_with: u16, times| {
+            start(9, LONG, move |_, earlier| {
+                if earlier < times {
+                    reply(fail_with, "busy")
+                } else {
+                    reply(200, commit("2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z"))
+                }
+            })
+        };
+        for status in [429, 502, 503] {
+            let (client, github) = flaky(status, 2);
+            assert!(client.get_commit_signals("a", "b", SHA).unwrap().exists);
+            assert_eq!(github.requests().len(), 3, "{status}");
+            assert_eq!(client.call_count.load(Ordering::Relaxed), 3);
+        }
+        let (client, github) = flaky(503, 3);
+        assert_eq!(
+            failure(client.get_commit_signals("a", "b", SHA)),
+            Some(Failure::Unavailable)
+        );
+        assert_eq!(github.requests().len(), 3);
+        // The same URL again gets the same verdict, not three more requests.
+        client.get_commit_signals("a", "b", SHA).unwrap_err();
+        assert_eq!(github.requests().len(), 3);
+    }
+
+    #[test]
+    fn retry_after_is_honoured_only_when_it_fits_the_timeout() {
+        let limited = |headers, timeout| {
+            start(9, timeout, move |_, earlier| match earlier {
+                0 => Reply {
+                    status: 403,
+                    headers,
+                    body: "secondary rate limit".into(),
+                },
+                _ => reply(404, ""),
+            })
+        };
+        let begun = Instant::now();
+        let (client, _) = limited("retry-after: 1\r\n", LONG);
+        assert!(!client.get_commit_signals("a", "b", SHA).unwrap().exists);
+        assert!(begun.elapsed() >= Duration::from_secs(1));
+
+        for headers in [
+            "retry-after: 60\r\n",
+            "retry-after: 18446744073709551615\r\n",
+        ] {
+            let begun = Instant::now();
+            let (client, github) = limited(headers, LONG);
+            assert_eq!(
+                failure(client.get_commit_signals("a", "b", SHA)),
+                Some(Failure::RateLimited)
+            );
+            assert_eq!(github.requests().len(), 1);
+            assert!(begun.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn the_timeout_covers_all_attempts() {
+        let (client, _) = start(9, Duration::from_millis(400), |_, _| {
+            std::thread::sleep(Duration::from_millis(300));
+            reply(503, "")
+        });
+        let begun = Instant::now();
+        client.get_commit_signals("a", "b", SHA).unwrap_err();
+        assert!(begun.elapsed() < Duration::from_millis(900));
+    }
+
+    #[test]
+    fn concurrent_questions_about_one_url_send_one_request() {
+        let (client, github) = start(9, LONG, |_, _| {
+            std::thread::sleep(Duration::from_millis(50));
+            reply(200, r#"{"default_branch": "main"}"#)
+        });
+        let answers = parallel_map(&[(); 12], |()| client.get_repo_info("a", "b").unwrap());
+        assert!(answers.iter().all(|info| info.default_branch == "main"));
+        assert_eq!(github.requests().len(), 1);
+    }
+
+    #[test]
+    fn the_call_budget_is_exact_under_concurrency() {
+        let (client, github) = start(10, LONG, |_, _| reply(404, ""));
+        let repos: Vec<String> = (0..40).map(|i| format!("r{i}")).collect();
+        let answers = parallel_map(&repos, |repo| client.get_commit_signals("a", repo, SHA));
+        let refused = answers
+            .into_iter()
+            .filter(
+                |answer| matches!(answer, Err(err) if Failure::of(err) == Some(Failure::Budget)),
+            )
+            .count();
+        assert_eq!((github.requests().len(), refused), (10, 30));
+    }
+
+    #[test]
+    fn connections_are_reused_after_error_answers() {
+        let (client, github) = start(20, LONG, |_, _| reply(404, "{}"));
+        for i in 0..10 {
+            let repo = format!("r{i}");
+            client.get_commit_signals("a", &repo, SHA).unwrap();
+        }
+        assert_eq!(github.connections.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn refs_are_encoded_and_nested_tags_followed() {
+        let tag = |kind: &str, sha: &str| {
+            format!(
+                r#"{{"object": {{"type": "{kind}", "sha": "{sha}"}}, "tagger": {{"date": "{sha}"}}}}"#
+            )
+        };
+        let (outer, inner) = ("1".repeat(40), "2".repeat(40));
+        let created = inner.clone();
+        let (client, github) = start(20, LONG, move |path, _| {
+            let body = if path.contains("/git/ref/tags/") {
+                tag("tag", &outer)
+            } else if path.ends_with(&outer) {
+                tag("tag", &inner)
+            } else if path.ends_with(&inner) {
+                tag("commit", SHA)
+            } else {
+                r#"{"status": "behind"}"#.to_string()
+            };
+            reply(200, body)
+        });
+        assert_eq!(
+            client.resolve_tag("a", "b", "x/v1+b").unwrap().as_deref(),
+            Some(SHA)
+        );
+        // The date of the tag asked about, not of the one it points to. The fake
+        // uses the SHA a tag points to as its date.
+        assert_eq!(
+            client.get_tag_creation_date("a", "b", "x/v1+b").unwrap(),
+            Some(created)
+        );
+        assert_eq!(
+            client
+                .is_commit_reachable("a", "b", SHA, "unstable/v1")
+                .unwrap(),
+            ReachabilityStatus::Reachable
+        );
+        let requests = github.requests();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert_eq!(requests[0], "/repos/a/b/git/ref/tags/x/v1%2Bb");
+        assert_eq!(
+            requests[3],
+            format!("/repos/a/b/compare/unstable/v1...{SHA}?per_page=1")
+        );
+    }
+
+    #[test]
+    fn a_ref_that_cannot_be_asked_about_sends_nothing() {
+        let (client, github) = start(9, LONG, |_, _| reply(200, "{}"));
+        for result in [
+            client.resolve_tag("a", "b", "../../x"),
+            client.resolve_tag("a", "..", "v1"),
+            client.get_action_yml("a", "b", Some("../x"), SHA),
+            client.get_attestation("a", "b", "HEAD"),
+        ] {
+            assert_eq!(failure(result), Some(Failure::InvalidName));
+        }
+        assert_eq!(github.requests().len(), 0);
+    }
+
+    #[test]
+    fn an_answer_without_a_known_status_is_an_error() {
+        for body in ["{}", r#"{"status": "sideways"}"#, "not json: ["] {
+            let (client, _) = start(9, LONG, move |_, _| reply(200, body));
+            assert_eq!(
+                failure(client.is_commit_reachable("a", "b", SHA, "main")),
+                Some(Failure::BadResponse),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_oversized_answer_is_an_error() {
+        let (client, github) = start(9, LONG, |_, _| {
+            reply(
+                200,
+                "x".repeat(usize::try_from(MAX_RESPONSE_BYTES).unwrap() + 1),
+            )
+        });
+        assert_eq!(
+            failure(client.get_repo_info("a", "b")),
+            Some(Failure::TooLarge)
+        );
+        assert_eq!(github.requests().len(), 1);
+    }
+
+    #[test]
+    fn attestations_are_looked_up_by_sha1_digest() {
+        let (client, github) = start(9, LONG, |_, _| reply(200, r#"{"attestations": []}"#));
+        client.get_attestation("a", "b", SHA).unwrap();
+        assert_eq!(
+            github.requests(),
+            [format!("/repos/a/b/attestations/sha1:{SHA}?per_page=100")]
+        );
     }
 }

@@ -1,6 +1,174 @@
-//! Test support.
+//! An in-memory [`Api`] for tests, with failure injection.
 
-#![allow(dead_code)]
+use super::client::{
+    Api, CommitSignals, CompareResult, CompareStatus, ReachabilityStatus, RepoInfo,
+};
+use super::failure::Failure;
+use crate::error::{Error, Result};
+use crate::scanner::{ActionRef, RefKind};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+pub(crate) struct FakeApi {
+    pub(crate) signals: CommitSignals,
+    pub(crate) repo: RepoInfo,
+    pub(crate) reachability: ReachabilityStatus,
+    /// Tag name to commit SHA.
+    pub(crate) tags: HashMap<String, String>,
+    pub(crate) tag_date: Option<String>,
+    /// `owner/repo[/path]@sha` to file contents.
+    pub(crate) action_ymls: HashMap<String, String>,
+    pub(crate) attestation: Option<String>,
+    pub(crate) summaries: Vec<String>,
+    /// Calls that fail: a method name, optionally followed by a space and the
+    /// repository.
+    pub(crate) failing: Vec<(&'static str, Failure)>,
+    /// Every call made, as `method owner/repo`.
+    pub(crate) calls: Mutex<Vec<String>>,
+}
+
+impl Default for FakeApi {
+    /// A healthy, old, signed commit on the default branch of a popular
+    /// repository.
+    fn default() -> Self {
+        Self {
+            signals: CommitSignals {
+                exists: true,
+                signed: true,
+                commit_date: Some("2024-01-01T00:00:00Z".into()),
+            },
+            repo: RepoInfo {
+                default_branch: "main".into(),
+                created_at: Some("2019-01-01T00:00:00Z".into()),
+                stargazers_count: Some(5000),
+                forks_count: Some(900),
+            },
+            reachability: ReachabilityStatus::Reachable,
+            tags: HashMap::new(),
+            tag_date: None,
+            action_ymls: HashMap::new(),
+            attestation: None,
+            summaries: Vec::new(),
+            failing: Vec::new(),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl FakeApi {
+    fn call(&self, method: &str, owner: &str, repo: &str) -> Result<()> {
+        let call = format!("{method} {owner}/{repo}");
+        let failure = self
+            .failing
+            .iter()
+            .find(|(pattern, _)| *pattern == method || *pattern == call)
+            .map(|(_, failure)| *failure);
+        self.calls.lock().expect("call log").push(call);
+        failure.map_or(Ok(()), |f| Err(Error::new(f.message().to_string())))
+    }
+
+    pub(crate) fn count(&self, prefix: &str) -> usize {
+        let calls = self.calls.lock().expect("call log");
+        calls.iter().filter(|c| c.starts_with(prefix)).count()
+    }
+}
+
+impl Api for FakeApi {
+    fn get_commit_signals(&self, owner: &str, repo: &str, _sha: &str) -> Result<CommitSignals> {
+        self.call("signals", owner, repo)?;
+        Ok(self.signals.clone())
+    }
+
+    fn resolve_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<Option<String>> {
+        self.call("resolve", owner, repo)?;
+        Ok(self.tags.get(tag).cloned())
+    }
+
+    fn find_tag_for_sha(&self, owner: &str, repo: &str, sha: &str) -> Option<String> {
+        self.call("find_tag", owner, repo).ok()?;
+        let mut names: Vec<_> = self.tags.iter().filter(|(_, s)| *s == sha).collect();
+        names.sort();
+        names.first().map(|(name, _)| (*name).clone())
+    }
+
+    fn get_repo_info(&self, owner: &str, repo: &str) -> Result<RepoInfo> {
+        self.call("repo", owner, repo)?;
+        Ok(self.repo.clone())
+    }
+
+    fn is_commit_reachable(
+        &self,
+        owner: &str,
+        repo: &str,
+        _sha: &str,
+        _default_branch: &str,
+    ) -> Result<ReachabilityStatus> {
+        self.call("reachable", owner, repo)?;
+        Ok(self.reachability)
+    }
+
+    fn get_tag_creation_date(&self, owner: &str, repo: &str, _tag: &str) -> Result<Option<String>> {
+        self.call("tag_date", owner, repo)?;
+        Ok(self.tag_date.clone())
+    }
+
+    fn get_action_yml(
+        &self,
+        owner: &str,
+        repo: &str,
+        path: Option<&str>,
+        sha: &str,
+    ) -> Result<Option<String>> {
+        self.call("action_yml", owner, repo)?;
+        let path = path.map_or_else(String::new, |p| format!("/{p}"));
+        Ok(self
+            .action_ymls
+            .get(&format!("{owner}/{repo}{path}@{sha}"))
+            .cloned())
+    }
+
+    fn compare_commits(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<CompareResult> {
+        self.call("compare", owner, repo)?;
+        Ok(CompareResult {
+            owner: owner.into(),
+            repo: repo.into(),
+            old_sha: base.into(),
+            new_sha: head.into(),
+            status: CompareStatus::Ahead,
+            ahead_by: 400,
+            behind_by: 0,
+            files_changed: 300,
+            commit_summaries: self.summaries.clone(),
+            html_url: "https://github.com/a/b/compare/x...y".into(),
+        })
+    }
+
+    fn get_attestation(&self, owner: &str, repo: &str, _sha: &str) -> Result<Option<String>> {
+        self.call("attestation", owner, repo)?;
+        Ok(self.attestation.clone())
+    }
+}
+
+/// A SHA-pinned `uses:` of `target` (`owner/repo[/path]`) in `file`.
+pub(crate) fn pinned(target: &str, sha: &str, comment: Option<&str>) -> ActionRef {
+    let mut parts = target.splitn(3, '/').map(str::to_string);
+    ActionRef {
+        file: PathBuf::from("workflow.yml"),
+        owner: parts.next().expect("owner"),
+        repo: parts.next().expect("repo"),
+        path: parts.next(),
+        ref_str: sha.into(),
+        ref_kind: RefKind::FullSha,
+        comment_version: comment.map(str::to_string),
+    }
+}
 
 /// Just enough DER to build certificates that carry real signatures.
 pub(crate) mod certs {

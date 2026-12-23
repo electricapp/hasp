@@ -1,6 +1,6 @@
 use crate::audit::{AuditFinding, Check, Severity};
 use crate::error::{Context, Result, bail};
-use crate::github::{CompareResult, VerificationResult, VerificationStatus};
+use crate::github::{CompareResult, CompareStatus, VerificationResult, VerificationStatus};
 use crate::scanner::{
     ActionRef, ActionRefChange, ContainerPinKind, ContainerRef, ContainerRefKind, RefKind,
     SkippedRef, SkippedRefKind,
@@ -342,6 +342,9 @@ pub(crate) fn write_verification_results(
                 ("mutable_ref", resolved.as_deref(), None, None)
             }
             VerificationStatus::Skipped => ("skipped", None, None, None),
+            VerificationStatus::Unchecked { reason } => {
+                ("unchecked", Some(reason.as_str()), None, None)
+            }
             VerificationStatus::CommentMismatch {
                 comment_version,
                 tag_resolves_to,
@@ -393,6 +396,7 @@ pub(crate) fn write_verification_results(
 
     for cr in compare_results {
         let ahead = cr.ahead_by.to_string();
+        let behind = cr.behind_by.to_string();
         let files = cr.files_changed.to_string();
         // Sanitize \x1f from summaries before using it as delimiter,
         // so a commit message containing literal \x1f can't corrupt the split.
@@ -414,6 +418,8 @@ pub(crate) fn write_verification_results(
                 &files,
                 &cr.html_url,
                 &summaries_joined,
+                cr.status.name(),
+                &behind,
             ],
         )?;
     }
@@ -475,7 +481,7 @@ pub(crate) fn read_verification_results(mut reader: impl Read) -> Result<VerifyP
                 });
             }
             "COMPARE" => {
-                ensure_len(&fields, 9, line_no + 2)?;
+                ensure_len(&fields, 11, line_no + 2)?;
                 let summaries_raw = decode_string(fields[8])?;
                 let commit_summaries: Vec<String> = if summaries_raw.is_empty() {
                     Vec::new()
@@ -487,8 +493,11 @@ pub(crate) fn read_verification_results(mut reader: impl Read) -> Result<VerifyP
                     repo: decode_string(fields[2])?,
                     old_sha: decode_string(fields[3])?,
                     new_sha: decode_string(fields[4])?,
-                    ahead_by: decode_string(fields[5])?.parse().unwrap_or(0),
-                    files_changed: decode_string(fields[6])?.parse().unwrap_or(0),
+                    status: CompareStatus::from_name(&decode_string(fields[9])?)
+                        .context("Unknown COMPARE status")?,
+                    ahead_by: parse_count(fields[5])?,
+                    behind_by: parse_count(fields[10])?,
+                    files_changed: parse_count(fields[6])?,
                     html_url: decode_string(fields[7])?,
                     commit_summaries,
                 });
@@ -509,6 +518,12 @@ pub(crate) fn read_verification_results(mut reader: impl Read) -> Result<VerifyP
     })
 }
 
+fn parse_count(field: &str) -> Result<u32> {
+    decode_string(field)?
+        .parse()
+        .context("Malformed count in COMPARE record")
+}
+
 fn parse_verification_status(
     kind: &str,
     extra_a: &str,
@@ -522,6 +537,9 @@ fn parse_verification_status(
             resolved: decode_optional_string(extra_a)?,
         }),
         "skipped" => Ok(VerificationStatus::Skipped),
+        "unchecked" => Ok(VerificationStatus::Unchecked {
+            reason: decode_string(extra_a)?,
+        }),
         "comment_mismatch" => Ok(VerificationStatus::CommentMismatch {
             comment_version: decode_optional_string(extra_a)?
                 .context("Missing comment_mismatch.comment_version")?,
@@ -949,6 +967,37 @@ mod tests {
             "test warning provenance finding"
         );
         assert!(decoded.provenance_findings[1].is_warning);
+    }
+
+    #[test]
+    fn unchecked_refs_and_comparisons_round_trip() {
+        use crate::github::testing::pinned;
+
+        let sha = "0123456789012345678901234567890123456789";
+        let results = [VerificationResult {
+            action_ref: pinned("actions/checkout", sha, None),
+            status: VerificationStatus::Unchecked {
+                reason: "rate\tlimited".into(),
+            },
+        }];
+        let compared = [CompareResult {
+            owner: "a".into(),
+            repo: "b".into(),
+            old_sha: sha.into(),
+            new_sha: sha.into(),
+            status: CompareStatus::Diverged,
+            ahead_by: 3,
+            behind_by: 7,
+            files_changed: 300,
+            commit_summaries: vec!["one".into(), "two".into()],
+            html_url: "https://github.com/a/b".into(),
+        }];
+
+        let mut buf = Vec::new();
+        write_verification_results(&mut buf, &results, &[], &compared).unwrap();
+        let decoded = read_verification_results(buf.as_slice()).unwrap();
+        assert_eq!(decoded.results, results);
+        assert_eq!(decoded.compare_results, compared);
     }
 
     #[test]

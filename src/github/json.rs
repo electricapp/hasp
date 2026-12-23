@@ -1,9 +1,10 @@
 use crate::error::{Context, Result, bail};
 use base64::Engine as _;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use yaml_rust2::Yaml;
 
-use super::client::{AnnotatedTagInfo, RepoInfo};
+use super::client::{AnnotatedTagInfo, CompareResult, CompareStatus, GitObject, RepoInfo};
 
 // ─── Cached YAML key accessors (avoid repeated heap allocation) ──────────────
 
@@ -51,42 +52,78 @@ pub(super) fn yaml_field_cached<'a>(value: &'a Yaml, key: &Yaml) -> Option<&'a Y
 
 // ─── JSON / YAML parsing utilities ───────────────────────────────────────────
 
+/// Parse JSON with the YAML parser, which accepts it except for one thing:
+/// YAML has no `\uD83D\uDE80`-style surrogate pairs.
 pub(super) fn parse_json_doc(body: &str) -> Result<Yaml> {
-    let mut docs =
-        yaml_rust2::YamlLoader::load_from_str(body).context("Failed to parse GitHub API JSON")?;
+    let mut docs = crate::scanner::load_yaml_guarded(&join_surrogate_pairs(body))
+        .context("Failed to parse JSON")?;
     docs.pop()
-        .context("GitHub API response did not contain a JSON document")
+        .context("Response did not contain a JSON document")
 }
 
-pub(super) fn parse_git_ref_target(body: &str) -> Result<(String, String)> {
-    let doc = parse_json_doc(body)?;
-    let obj = yaml_field_cached(&doc, key_object());
-    let obj_type = obj
-        .and_then(|o| yaml_field_cached(o, key_type()))
-        .and_then(Yaml::as_str)
-        .context("Missing object.type in git/ref response")?
-        .to_string();
-    let sha = obj
-        .and_then(|o| yaml_field_cached(o, key_sha()))
-        .and_then(Yaml::as_str)
-        .context("Missing object.sha in git/ref response")?
-        .to_string();
-    Ok((obj_type, sha))
+/// Replace escaped surrogate pairs with the character they stand for. A lone
+/// surrogate stands for nothing and becomes U+FFFD.
+fn join_surrogate_pairs(json: &str) -> Cow<'_, str> {
+    fn unit(rest: &str) -> Option<u32> {
+        let hex = rest.strip_prefix("\\u")?.get(..4)?;
+        hex.bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| u32::from_str_radix(hex, 16).ok())?
+    }
+
+    if !json.contains("\\ud") && !json.contains("\\uD") {
+        return Cow::Borrowed(json);
+    }
+    let mut out = String::with_capacity(json.len());
+    let mut rest = json;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let consumed = match (unit(rest), rest.get(6..).and_then(unit)) {
+            (Some(high @ 0xD800..=0xDBFF), Some(low @ 0xDC00..=0xDFFF)) => {
+                let code = 0x1_0000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+                out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                12
+            }
+            (Some(0xD800..=0xDFFF), _) => {
+                out.push(char::REPLACEMENT_CHARACTER);
+                6
+            }
+            _ => {
+                // Copy the backslash together with the character it escapes, so
+                // the second half of `\\` is not taken for a new escape.
+                let len = 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+                out.push_str(&rest[..len]);
+                len
+            }
+        };
+        rest = &rest[consumed..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
-#[cfg(test)]
-pub(super) fn parse_git_tag_target(body: &str) -> Result<String> {
-    Ok(parse_git_tag_info(body)?.object_sha)
+fn parse_git_object(doc: &Yaml) -> Result<GitObject> {
+    let object = yaml_field_cached(doc, key_object()).context("Missing object in response")?;
+    let field = |key| {
+        yaml_field_cached(object, key)
+            .and_then(Yaml::as_str)
+            .map(str::to_string)
+    };
+    Ok(GitObject {
+        kind: field(key_type()).context("Missing object.type in response")?,
+        sha: field(key_sha()).context("Missing object.sha in response")?,
+    })
+}
+
+pub(super) fn parse_git_ref_target(body: &str) -> Result<GitObject> {
+    parse_git_object(&parse_json_doc(body)?)
 }
 
 pub(super) fn parse_git_tag_info(body: &str) -> Result<AnnotatedTagInfo> {
     let doc = parse_json_doc(body)?;
     Ok(AnnotatedTagInfo {
-        object_sha: yaml_field_cached(&doc, key_object())
-            .and_then(|o| yaml_field_cached(o, key_sha()))
-            .and_then(Yaml::as_str)
-            .map(str::to_string)
-            .context("Missing object.sha in tag response")?,
+        object: parse_git_object(&doc)?,
         tagger_date: yaml_field_cached(&doc, key_tagger())
             .and_then(|t| yaml_field_cached(t, key_date()))
             .and_then(Yaml::as_str)
@@ -99,7 +136,7 @@ pub(super) fn parse_repo_info(body: &str) -> Result<RepoInfo> {
     Ok(RepoInfo {
         default_branch: yaml_field_cached(&doc, key_default_branch())
             .and_then(Yaml::as_str)
-            .unwrap_or("main")
+            .context("Missing default_branch in response")?
             .to_string(),
         created_at: yaml_field_cached(&doc, key_created_at())
             .and_then(Yaml::as_str)
@@ -145,51 +182,74 @@ yaml_key!(key_html_url, "html_url");
 yaml_key!(key_commits, "commits");
 yaml_key!(key_message, "message");
 yaml_key!(key_files, "files");
-yaml_key!(key_total_commits, "total_commits");
+yaml_key!(key_behind_by, "behind_by");
 
-pub(super) fn parse_compare_response(body: &str) -> Result<super::client::CompareResult> {
+/// Keeps the first line of at most `max_summaries` commit messages, each cut to
+/// `max_summary_bytes`. `owner`, `repo` and the SHAs are left for the caller.
+pub(super) fn parse_compare_response(
+    body: &str,
+    max_summaries: usize,
+    max_summary_bytes: usize,
+) -> Result<CompareResult> {
     let doc = parse_json_doc(body)?;
-
-    let ahead_by = yaml_field_cached(&doc, key_ahead_by())
-        .or_else(|| yaml_field_cached(&doc, key_total_commits()))
-        .and_then(Yaml::as_i64)
-        .unwrap_or(0);
-
-    let html_url = yaml_field_cached(&doc, key_html_url())
+    let count = |key| {
+        yaml_field_cached(&doc, key)
+            .and_then(Yaml::as_i64)
+            .and_then(|n| u32::try_from(n).ok())
+            .context("Missing commit count in comparison")
+    };
+    let status = yaml_field_cached(&doc, key_status())
         .and_then(Yaml::as_str)
-        .unwrap_or("")
-        .to_string();
-
-    let files_changed = yaml_field_cached(&doc, key_files())
+        .and_then(CompareStatus::from_name)
+        .context("Missing status in comparison")?;
+    let files = yaml_field_cached(&doc, key_files())
         .and_then(Yaml::as_vec)
         .map_or(0, Vec::len);
+    let commits = yaml_field_cached(&doc, key_commits())
+        .and_then(Yaml::as_vec)
+        .map_or(&[][..], Vec::as_slice);
 
-    let mut commit_summaries = Vec::new();
-    if let Some(commits) = yaml_field_cached(&doc, key_commits()).and_then(Yaml::as_vec) {
-        for (i, commit_entry) in commits.iter().enumerate() {
-            if i >= 10 {
-                break;
-            }
-            let msg = yaml_field_cached(commit_entry, key_commit())
-                .and_then(|c| yaml_field_cached(c, key_message()))
-                .and_then(Yaml::as_str)
-                .unwrap_or("");
-            // Take only the first line of the commit message
-            let first_line = msg.lines().next().unwrap_or("");
-            commit_summaries.push(first_line.to_string());
-        }
-    }
-
-    Ok(super::client::CompareResult {
+    Ok(CompareResult {
         owner: String::new(),
         repo: String::new(),
         old_sha: String::new(),
         new_sha: String::new(),
-        ahead_by: u32::try_from(ahead_by).unwrap_or(0),
-        files_changed: u32::try_from(files_changed).unwrap_or(0),
-        commit_summaries,
-        html_url,
+        status,
+        ahead_by: count(key_ahead_by())?,
+        behind_by: count(key_behind_by())?,
+        files_changed: u32::try_from(files).unwrap_or(u32::MAX),
+        commit_summaries: commits
+            .iter()
+            .take(max_summaries)
+            .map(|entry| {
+                let message = yaml_field_cached(entry, key_commit())
+                    .and_then(|c| yaml_field_cached(c, key_message()))
+                    .and_then(Yaml::as_str)
+                    .unwrap_or("");
+                summarize(message, max_summary_bytes)
+            })
+            .collect(),
+        html_url: yaml_field_cached(&doc, key_html_url())
+            .and_then(Yaml::as_str)
+            .unwrap_or("")
+            .to_string(),
     })
+}
+
+/// First line of a commit message, cut to `max_bytes` and safe to print: control
+/// characters could otherwise drive the terminal the report is shown on.
+fn summarize(message: &str, max_bytes: usize) -> String {
+    let line = message.lines().next().unwrap_or("");
+    let mut out = String::new();
+    for c in line.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        if out.len() + c.len_utf8() > max_bytes - '…'.len_utf8() {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Search an already-parsed tags JSON array for a tag pointing to `target_sha`.
@@ -235,9 +295,9 @@ mod tests {
             }
         }"#;
 
-        let (obj_type, sha) = parse_git_ref_target(body).unwrap();
-        assert_eq!(obj_type, "tag");
-        assert_eq!(sha, "nested-tag-object-sha");
+        let object = parse_git_ref_target(body).unwrap();
+        assert_eq!(object.kind, "tag");
+        assert_eq!(object.sha, "nested-tag-object-sha");
     }
 
     #[test]
@@ -251,11 +311,9 @@ mod tests {
             }
         }"#;
 
-        assert_eq!(parse_git_tag_target(body).unwrap(), "real-commit-sha");
-        assert_eq!(
-            parse_git_tag_info(body).unwrap().object_sha,
-            "real-commit-sha"
-        );
+        let info = parse_git_tag_info(body).unwrap();
+        assert_eq!(info.object.sha, "real-commit-sha");
+        assert_eq!(info.object.kind, "commit");
     }
 
     #[test]
@@ -266,5 +324,60 @@ mod tests {
         }"#;
 
         assert_eq!(parse_contents_body(body).unwrap(), "name: test\n");
+    }
+
+    #[test]
+    fn json_escapes_decode_as_json_defines_them() {
+        for (json, expected) in [
+            (r#""\ud83d\ude80 ship""#, "🚀 ship"),
+            (r#""\uD83D\uDE80\ud83d\ude80""#, "🚀🚀"),
+            // An escaped backslash followed by text that looks like an escape.
+            (r#""\\ud83d\\ude80""#, r"\ud83d\ude80"),
+            (r#""\\\ud83d\ude80""#, r"\🚀"),
+            (r#""a\ud83d b\ude80""#, "a\u{FFFD} b\u{FFFD}"),
+            (r#""caf\u00e9 \/ \"q\" \n""#, "café / \"q\" \n"),
+        ] {
+            let doc = parse_json_doc(&format!(r#"{{"m": {json}}}"#)).unwrap();
+            let got = doc.as_hash().unwrap().values().next().unwrap().as_str();
+            assert_eq!(got, Some(expected), "{json}");
+        }
+    }
+
+    #[test]
+    fn repo_info_needs_a_default_branch() {
+        parse_repo_info(r#"{"stargazers_count": 1}"#).unwrap_err();
+    }
+
+    fn compare(json: &str) -> Result<CompareResult> {
+        parse_compare_response(json, 10, 200)
+    }
+
+    #[test]
+    fn comparison_keeps_direction_and_bounds_summaries() {
+        let long = format!("bad\\u001b[2Jword {}", "é".repeat(5000));
+        let commits = vec![format!(r#"{{"commit": {{"message": "{long}\nbody"}}}}"#); 50].join(",");
+        let result = compare(&format!(
+            r#"{{"status": "diverged", "ahead_by": 50, "behind_by": 7, "commits": [{commits}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(result.status, CompareStatus::Diverged);
+        assert_eq!((result.ahead_by, result.behind_by), (50, 7));
+        assert_eq!(result.commit_summaries.len(), 10);
+        for summary in &result.commit_summaries {
+            assert!(summary.len() <= 200, "{} bytes", summary.len());
+            assert!(summary.starts_with("bad [2Jword é"), "{summary}");
+            assert!(summary.ends_with('…'), "{summary}");
+        }
+    }
+
+    #[test]
+    fn incomplete_comparisons_are_errors() {
+        for json in [
+            r#"{"ahead_by": 1, "behind_by": 0}"#,
+            r#"{"status": "new-kind", "ahead_by": 1, "behind_by": 0}"#,
+            r#"{"status": "ahead", "behind_by": 0}"#,
+        ] {
+            assert!(compare(json).is_err(), "{json}");
+        }
     }
 }

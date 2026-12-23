@@ -1,8 +1,10 @@
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::scanner::{ActionRef, RefKind};
 use std::collections::HashMap;
 
 use super::client::Api;
+use super::failure::Failure;
+use super::parallel::parallel_map;
 
 // ─── Result types ────────────────────────────────────────────────────────────
 
@@ -21,6 +23,10 @@ pub(crate) enum VerificationStatus {
         /// The tag that the pinned SHA actually corresponds to (reverse lookup)
         pinned_version: Option<String>,
     },
+    /// GitHub could not be asked, so nothing is known about the pin.
+    Unchecked {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,87 +37,90 @@ pub(crate) struct VerificationResult {
 
 // ─── Verification orchestration ───────────────────────────────────────────────
 
+/// Check every ref, several at a time, with one status per ref in input order.
+///
+/// A ref that cannot be checked gets [`VerificationStatus::Unchecked`]. Only a
+/// rejected token is an error, because then no ref can be checked at all.
 pub(crate) fn verify_all_with_api(
-    client: &impl Api,
+    client: &(impl Api + Sync),
     refs: &[ActionRef],
 ) -> Result<Vec<VerificationResult>> {
-    let mut cache: HashMap<String, VerificationStatus> = HashMap::new();
-    let mut tag_resolution_cache: HashMap<String, Option<String>> = HashMap::new();
-    let mut results = Vec::with_capacity(refs.len());
-
+    let mut index: HashMap<(String, String, &str, Option<&str>), usize> = HashMap::new();
+    let mut unique: Vec<&ActionRef> = Vec::new();
+    let mut slots = Vec::with_capacity(refs.len());
     for action_ref in refs {
-        let key = format!(
-            "{}/{}/{}",
-            action_ref.owner, action_ref.repo, action_ref.ref_str
-        );
-
-        #[allow(clippy::option_if_let_else)] // borrow conflict prevents map_or_else
-        let mut status = if let Some(cached) = cache.get(&key) {
-            cached.clone()
-        } else {
-            let s = match action_ref.ref_kind {
-                RefKind::FullSha => {
-                    let exists = client.verify_commit(
-                        &action_ref.owner,
-                        &action_ref.repo,
-                        &action_ref.ref_str,
-                    )?;
-                    if exists {
-                        VerificationStatus::Verified
-                    } else {
-                        VerificationStatus::NotFound
-                    }
-                }
-                RefKind::Mutable => {
-                    let resolved = client.resolve_tag(
-                        &action_ref.owner,
-                        &action_ref.repo,
-                        &action_ref.ref_str,
-                    )?;
-                    VerificationStatus::MutableRef { resolved }
-                }
-            };
-            cache.insert(key, s.clone());
-            s
-        };
-
-        // Check inline comment version against actual tag resolution
-        if let (VerificationStatus::Verified, Some(ver)) = (&status, &action_ref.comment_version) {
-            // Cache comment-version tag resolutions to avoid duplicate API calls
-            // when many refs share the same comment version (e.g. "# v4")
-            let comment_key = format!("{}/{}/{}", action_ref.owner, action_ref.repo, ver);
-            #[allow(clippy::option_if_let_else)] // borrow conflict prevents map_or_else
-            let tag_sha = if let Some(cached) = tag_resolution_cache.get(&comment_key) {
-                cached.clone()
-            } else {
-                let resolved = client.resolve_tag(&action_ref.owner, &action_ref.repo, ver)?;
-                tag_resolution_cache.insert(comment_key, resolved.clone());
-                resolved
-            };
-
-            let sha_matches = tag_sha.as_ref().is_some_and(|s| s == &action_ref.ref_str);
-
-            if !sha_matches {
-                let pinned_version = client.find_tag_for_sha(
-                    &action_ref.owner,
-                    &action_ref.repo,
-                    &action_ref.ref_str,
-                );
-                status = VerificationStatus::CommentMismatch {
-                    comment_version: ver.clone(),
-                    tag_resolves_to: tag_sha,
-                    pinned_version,
-                };
-            }
-        }
-
-        results.push(VerificationResult {
-            action_ref: action_ref.clone(),
-            status,
-        });
+        let slot = *index
+            .entry((
+                action_ref.owner.to_lowercase(),
+                action_ref.repo.to_lowercase(),
+                &action_ref.ref_str,
+                action_ref.comment_version.as_deref(),
+            ))
+            .or_insert_with(|| {
+                unique.push(action_ref);
+                unique.len() - 1
+            });
+        slots.push(slot);
     }
 
-    Ok(results)
+    let statuses = parallel_map(&unique, |action_ref| {
+        check_ref(client, action_ref).or_else(|err| {
+            if Failure::of(&err) == Some(Failure::Auth) {
+                Err(err)
+            } else {
+                Ok(unchecked(&err, action_ref))
+            }
+        })
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
+
+    Ok(refs
+        .iter()
+        .zip(slots)
+        .map(|(action_ref, slot)| VerificationResult {
+            action_ref: action_ref.clone(),
+            status: statuses[slot].clone(),
+        })
+        .collect())
+}
+
+fn unchecked(err: &Error, action_ref: &ActionRef) -> VerificationStatus {
+    match action_ref.ref_kind {
+        RefKind::FullSha => VerificationStatus::Unchecked {
+            reason: err.msg().to_string(),
+        },
+        // Already reported for being mutable; only the suggested pin is lost.
+        RefKind::Mutable => VerificationStatus::MutableRef { resolved: None },
+    }
+}
+
+fn check_ref(client: &impl Api, action_ref: &ActionRef) -> Result<VerificationStatus> {
+    let ActionRef {
+        owner,
+        repo,
+        ref_str,
+        ..
+    } = action_ref;
+    if action_ref.ref_kind == RefKind::Mutable {
+        let resolved = client.resolve_tag(owner, repo, ref_str)?;
+        return Ok(VerificationStatus::MutableRef { resolved });
+    }
+    if !client.get_commit_signals(owner, repo, ref_str)?.exists {
+        return Ok(VerificationStatus::NotFound);
+    }
+    let Some(version) = &action_ref.comment_version else {
+        return Ok(VerificationStatus::Verified);
+    };
+    let tag_resolves_to = client.resolve_tag(owner, repo, version)?;
+    if tag_resolves_to.as_ref() == Some(ref_str) {
+        return Ok(VerificationStatus::Verified);
+    }
+    Ok(VerificationStatus::CommentMismatch {
+        comment_version: version.clone(),
+        tag_resolves_to,
+        pinned_version: client.find_tag_for_sha(owner, repo, ref_str),
+    })
 }
 
 pub(crate) fn skip_verify(refs: &[ActionRef]) -> Vec<VerificationResult> {
@@ -124,4 +133,92 @@ pub(crate) fn skip_verify(refs: &[ActionRef]) -> Vec<VerificationResult> {
             },
         })
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::super::testing::{FakeApi, pinned};
+    use super::*;
+
+    const SHA: &str = "0123456789012345678901234567890123456789";
+
+    fn mutable(target: &str, name: &str) -> ActionRef {
+        let mut action_ref = pinned(target, name, None);
+        action_ref.ref_kind = RefKind::Mutable;
+        action_ref
+    }
+
+    #[test]
+    fn a_failed_lookup_affects_only_its_own_ref() {
+        let api = FakeApi {
+            failing: vec![
+                ("signals acme/down", Failure::Unavailable),
+                ("resolve acme/odd", Failure::InvalidName),
+            ],
+            ..FakeApi::default()
+        };
+        let refs = [
+            pinned("acme/up", SHA, None),
+            pinned("acme/down", SHA, None),
+            mutable("acme/odd", "a b"),
+            pinned("acme/up2", SHA, None),
+        ];
+        let statuses: Vec<_> = verify_all_with_api(&api, &refs)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                VerificationStatus::Verified,
+                VerificationStatus::Unchecked {
+                    reason: Failure::Unavailable.message().into()
+                },
+                VerificationStatus::MutableRef { resolved: None },
+                VerificationStatus::Verified,
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_version_comment_is_not_a_pass() {
+        let api = FakeApi {
+            failing: vec![("resolve", Failure::RateLimited)],
+            ..FakeApi::default()
+        };
+        let results = verify_all_with_api(&api, &[pinned("acme/a", SHA, Some("v1"))]).unwrap();
+        assert!(matches!(
+            results[0].status,
+            VerificationStatus::Unchecked { .. }
+        ));
+    }
+
+    #[test]
+    fn a_rejected_token_stops_the_run() {
+        let api = FakeApi {
+            failing: vec![("signals", Failure::Auth)],
+            ..FakeApi::default()
+        };
+        let err = verify_all_with_api(&api, &[pinned("acme/a", SHA, None)]).unwrap_err();
+        assert_eq!(Failure::of(&err), Some(Failure::Auth));
+    }
+
+    #[test]
+    fn repeats_are_looked_up_once_and_results_keep_input_order() {
+        let api = FakeApi::default();
+        let refs: Vec<_> = (0..30)
+            .map(|i| {
+                pinned(
+                    &format!("{}/r{}", ["acme", "Acme"][i % 2], i / 2 % 5),
+                    SHA,
+                    None,
+                )
+            })
+            .collect();
+        let results = verify_all_with_api(&api, &refs).unwrap();
+        assert!(results.iter().map(|r| &r.action_ref).eq(refs.iter()));
+        assert_eq!(api.count("signals"), 5);
+    }
 }

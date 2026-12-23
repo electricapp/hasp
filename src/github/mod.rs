@@ -1,18 +1,24 @@
 mod client;
 mod connector;
+mod failure;
 mod json;
+mod parallel;
 mod provenance;
 mod sigstore;
 pub(crate) mod slsa;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 mod transitive;
+mod validate;
 mod verify;
 
 pub(crate) use client::{
-    Api, Client, CompareResult, DEFAULT_HTTP_TIMEOUT_SECS, ReachabilityStatus, RepoInfo,
+    Api, COMPARE_FILE_LIMIT, Client, CommitSignals, CompareResult, CompareStatus,
+    DEFAULT_HTTP_TIMEOUT_SECS, MAX_REQUESTS_PER_CALL, ReachabilityStatus, RepoInfo,
     create_github_download_agent, pre_resolve_api,
 };
+pub(crate) use failure::Failure;
+pub(crate) use parallel::WORKERS;
 pub(crate) use provenance::check_provenance_with_api;
 pub(crate) use transitive::scan_transitive_with_api;
 pub(crate) use verify::{VerificationResult, VerificationStatus, skip_verify, verify_all_with_api};

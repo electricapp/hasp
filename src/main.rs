@@ -799,7 +799,10 @@ fn run_internal_verify(args: &cli::Args) -> Result<()> {
     let policy = load_policy(args, &canonical_dir, false)?;
 
     sandbox::phase2_deny_reads()?;
-    let client = proxy::Client::from_env()?;
+    let client = proxy::Client::from_env(
+        args.timeout_seconds
+            .unwrap_or(github::DEFAULT_HTTP_TIMEOUT_SECS),
+    )?;
     let results = github::verify_all_with_api(&client, &verifier_input.action_refs)?;
 
     let provenance_findings =

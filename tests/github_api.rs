@@ -70,7 +70,7 @@ fn security_action_min_sha_age_fires_for_codeql() {
 
 #[test]
 #[ignore = "requires GITHUB_TOKEN + network to hit API budget"]
-fn exceeding_api_budget_exits_two() {
+fn refs_beyond_the_api_budget_are_reported_as_unchecked() {
     let repo = make_git_repo("budget");
     let mut body = String::from(
         "name: CI\non: [push]\npermissions: {}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    permissions: { contents: read }\n    steps:\n",
@@ -96,15 +96,13 @@ fn exceeding_api_budget_exits_two() {
     let out = combined(&o).to_lowercase();
     assert_eq!(
         o.status.code(),
-        Some(2),
-        "expected exit 2 under budget exhaustion: {out}"
+        Some(1),
+        "refs that were not checked must fail the run: {out}"
     );
-    assert!(
-        out.contains("api call")
-            || out.contains("limit")
-            || out.contains("budget")
-            || out.contains("proxy shutting down"),
-        "expected budget-exhaustion message: {out}"
+    assert_eq!(
+        out.matches("could not be checked").count(),
+        10,
+        "expected each ref beyond the budget to be named: {out}"
     );
     let _ = std::fs::remove_dir_all(&repo);
 }

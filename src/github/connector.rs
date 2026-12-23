@@ -43,6 +43,7 @@ pub(super) fn pinned_agent(
         .redirect_auth_headers(RedirectAuthHeaders::SameHost)
         .http_status_as_error(false)
         .timeout_global(Some(timeout))
+        .max_idle_connections_per_host(super::parallel::WORKERS)
         .build();
     let connector = TcpConnector::default().chain(PinnedTlsConnector { tls });
     ureq::Agent::with_parts(config, connector, resolver)

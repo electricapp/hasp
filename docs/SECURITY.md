@@ -59,15 +59,16 @@ not silently accept less than the surface-level feature name suggests.
 
 What hasp does today:
 
-- Fetches the GitHub attestation bundle for a pinned SHA
+- Looks up GitHub attestations by the pinned commit (`sha1:<commit>`)
 - Decodes the DSSE envelope's base64 payload
 - Parses the in-toto Statement and validates `predicateType` is a SLSA
-  provenance version (v0.2 or v1)
+  provenance version (v0.1, v0.2 or v1)
 - Confirms a subject digest binds to the pinned SHA
-- Extracts `builder.id` and checks it against a trusted prefix list
-  (GitHub-hosted runners)
-- Walks the attestation cert's DER (v2.1) to extract the Fulcio-signed
-  SubjectAlternativeName URI (workflow identity) and issuer Common Name
+- Checks that `builder.id` is a GitHub-hosted runner or the workflow named in
+  the signing cert
+- Requires the signing cert to name a workflow of the action's own repository
+  (SubjectAlternativeName URI), issued on the word of GitHub Actions (Fulcio's
+  OIDC issuer extension). A cert without either is a mismatch, not a pass
 
 What hasp **does** do as of v2.2c:
 
@@ -90,6 +91,17 @@ What hasp **does** do as of v2.2c:
 
 What's still out of scope:
 
+- **Time of signing.** Fulcio certs are valid for ten minutes, so every one hasp
+  sees has expired. Proving that a signature was made while the cert was valid
+  takes the bundle's transparency-log entry or timestamp, and hasp checks
+  neither. Someone who got hold of a workflow's short-lived signing key could
+  use it later without hasp noticing. `gh attestation verify` does check this.
+- **Release attestations.** For repositories with immutable releases, GitHub
+  itself attests which commit a release tag is. That is what most lookups by
+  commit return, because build provenance usually names the built files instead.
+  hasp reports such a commit as having no SLSA attestation and mentions the
+  release. The attestation is signed by GitHub's private CA, which hasp does not
+  bundle, so its signature is not verified.
 - **Rotation.** Both bundled certs are valid through 2031-10-05.
   Rotation before then requires replacing the PEM files under
   `data/fulcio/` and shipping a new hasp release.
@@ -100,6 +112,13 @@ What's still out of scope:
   repository; the bundled root is a point-in-time pin. If Sigstore
   rotates the root CA (unplanned event), hasp needs a release to pick
   up the new root PEM.
+
+### Commit dates (`--min-sha-age`)
+
+The age of a commit is taken from the later of its author and committer dates.
+Whoever creates a commit can set both to anything, and GitHub's API does not say
+when a commit was pushed. The age checks catch new releases of honest projects
+and careless attackers, not someone who backdates a commit.
 
 ### Sandboxed `hasp diff` sandbox assertion
 

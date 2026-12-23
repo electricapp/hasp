@@ -1,7 +1,7 @@
 //! Minimal Sigstore evidence extraction from GitHub attestation bundles.
 //!
 //! v2.1 adds *identity* evidence: walks the DER of the attestation's
-//! verification-material certificate and surfaces two fields the cert
+//! verification-material certificate and surfaces the fields the cert
 //! cryptographically binds to (but that we do not ourselves verify against
 //! the Fulcio root in this pass):
 //!
@@ -9,20 +9,10 @@
 //!     in each cert. For GitHub Actions attestations this is a URL like
 //!     `https://github.com/owner/repo/.github/workflows/build.yml@refs/tags/v1.2.3`.
 //!     It identifies the exact workflow + ref that minted the attestation.
+//!   * **OIDC issuer** -- whose login Fulcio relied on. Only GitHub Actions
+//!     vouches for a workflow identity.
 //!   * **Issuer CN** -- identifies the CA that issued the cert. Fulcio CAs
 //!     name themselves `sigstore-intermediate` or similar in the Subject CN.
-//!
-//! ## What this adds over v1's predicate-only check
-//!
-//! The v1 `AttestationVerdict::Verified` meant: "the attestation's DSSE
-//! payload names this SHA, declares a SLSA predicate, and names a GitHub
-//! Actions builder." That is *unsigned* evidence from the decoded payload.
-//!
-//! With v2.1 we also report the cert-embedded identity, so findings can say
-//! "this attestation was minted by workflow X at ref Y." When that identity
-//! is present and issued by a Fulcio-shaped CA, users have strong evidence
-//! of *what* built the artifact -- even though hasp itself doesn't yet
-//! cryptographically verify the DSSE signature over the payload.
 //!
 //! ## v2.2a (landed): DSSE signature verification
 //!
@@ -33,7 +23,7 @@
 //!
 //! ## v2.2b (landed): Leaf-to-intermediate chain validation
 //!
-//! `verify_chain_to_fulcio` verifies the leaf cert's signature against
+//! `verify_chain_to` verifies the leaf cert's signature against
 //! the bundled Sigstore public-good Fulcio intermediate
 //! (`data/fulcio/intermediate_v1.pem`). Issuer DN is matched
 //! byte-for-byte against the bundled intermediate's Subject DN, and the
@@ -89,7 +79,7 @@ fn fulcio_intermediate_der() -> &'static [u8] {
 /// A mismatch returns `None`, which surfaces as `ChainVerdict::Malformed`
 /// to every caller — hasp fails closed rather than trusting a tampered
 /// intermediate.
-fn fulcio_intermediate_spki() -> Option<&'static FulcioSpki> {
+pub(super) fn fulcio_intermediate() -> Option<&'static FulcioSpki> {
     static SPKI: OnceLock<Option<FulcioSpki>> = OnceLock::new();
     SPKI.get_or_init(load_verified_intermediate).as_ref()
 }
@@ -125,11 +115,11 @@ fn load_verified_intermediate() -> Option<FulcioSpki> {
 }
 
 #[derive(Debug, Clone)]
-struct FulcioSpki {
+pub(super) struct FulcioSpki {
     /// SEC1 uncompressed point, 97 bytes for P-384 (0x04 || X(48) || Y(48))
-    point: Vec<u8>,
+    pub(super) point: Vec<u8>,
     /// Signed-name: the cert's Subject DN (for issuer-match on leaf certs).
-    subject: Vec<u8>,
+    pub(super) subject: Vec<u8>,
 }
 
 fn extract_intermediate_spki(der: &[u8]) -> Option<FulcioSpki> {
@@ -177,9 +167,22 @@ fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
 pub(crate) struct SignerIdentity {
     pub(crate) subject_uri: Option<String>,
     pub(crate) issuer_cn: Option<String>,
+    /// Whose login Fulcio relied on when it issued the cert.
+    pub(crate) oidc_issuer: Option<String>,
 }
 
+const GITHUB_ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
 impl SignerIdentity {
+    /// True when the cert was issued to a GitHub Actions job. Enterprises can
+    /// have their own issuer below GitHub's, as in `<issuer>/<enterprise>`.
+    pub(crate) fn is_github_actions(&self) -> bool {
+        self.oidc_issuer
+            .as_deref()
+            .and_then(|issuer| issuer.strip_prefix(GITHUB_ACTIONS_ISSUER))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+
     /// True when the issuer CN matches one of the strings we expect from
     /// Sigstore's public-good Fulcio CA or a Fulcio-shaped intermediate.
     pub(crate) fn looks_like_fulcio(&self) -> bool {
@@ -246,7 +249,10 @@ pub(crate) enum ChainVerdict {
 /// public-good Fulcio intermediate. This doesn't walk to the root -- it
 /// trusts the pinned intermediate directly. An attacker would need
 /// Sigstore's intermediate private key to forge a cert that passes.
-pub(crate) fn verify_chain_to_fulcio(bundle: &yaml_rust2::yaml::Hash) -> ChainVerdict {
+pub(super) fn verify_chain_to(
+    ca: Option<&FulcioSpki>,
+    bundle: &yaml_rust2::yaml::Hash,
+) -> ChainVerdict {
     let Some(material) = bundle
         .get(&Yaml::String("verificationMaterial".to_string()))
         .and_then(Yaml::as_hash)
@@ -259,7 +265,7 @@ pub(crate) fn verify_chain_to_fulcio(bundle: &yaml_rust2::yaml::Hash) -> ChainVe
     let Ok(leaf_der) = base64_decode(cert_b64) else {
         return ChainVerdict::Malformed("leaf cert base64 decode failed".into());
     };
-    let Some(intermediate_spki) = fulcio_intermediate_spki() else {
+    let Some(intermediate_spki) = ca else {
         return ChainVerdict::Malformed("bundled Fulcio intermediate could not be parsed".into());
     };
 
@@ -535,14 +541,15 @@ fn parse_cert_identity(der: &[u8]) -> Option<SignerIdentity> {
     }
 
     let issuer_cn = extract_common_name(issuer_name.value);
-    let subject_uri = extensions_tlv
+    let extensions = extensions_tlv
         .and_then(|wrapper| read_tlv(wrapper.value))
         .filter(|inner| inner.tag == 0x30)
-        .and_then(|inner| extract_subject_alt_name_uri(inner.value));
+        .map(|inner| inner.value);
 
     Some(SignerIdentity {
-        subject_uri,
+        subject_uri: extensions.and_then(extract_subject_alt_name_uri),
         issuer_cn,
+        oidc_issuer: extensions.and_then(extract_oidc_issuer),
     })
 }
 
@@ -568,42 +575,45 @@ fn extract_common_name(name_value: &[u8]) -> Option<String> {
     None
 }
 
-/// Walk Extensions to find `SubjectAlternativeName` (OID 2.5.29.17) and pull
-/// the first `GeneralName` of kind URI (tag 0x86).
-fn extract_subject_alt_name_uri(extensions_value: &[u8]) -> Option<String> {
-    for ext in walk_sequence(extensions_value) {
-        if ext.tag != 0x30 {
-            continue;
-        }
-        let parts = walk_sequence(ext.value);
-        let oid = parts.first()?;
-        if oid.tag != 0x06 {
-            continue;
-        }
-        // 2.5.29.17 encoded: 0x55 0x1D 0x11
-        if oid.value != [0x55, 0x1D, 0x11] {
-            continue;
-        }
-        // Extension value is an OCTET STRING whose contents are the SAN SEQUENCE.
-        for part in parts.iter().skip(1) {
-            if part.tag == 0x04 {
-                let inner = read_tlv(part.value)?;
-                if inner.tag != 0x30 {
-                    return None;
-                }
-                for name in walk_sequence(inner.value) {
-                    // uniformResourceIdentifier = [6] IA5String (implicit) -> tag 0x86.
-                    if name.tag == 0x86 {
-                        return std::str::from_utf8(name.value).ok().map(str::to_string);
-                    }
-                }
+/// Contents of the extension with this OID: what its OCTET STRING wraps.
+fn extension_value<'a>(extensions: &'a [u8], oid: &[u8]) -> Option<&'a [u8]> {
+    walk_sequence(extensions)
+        .into_iter()
+        .filter(|ext| ext.tag == 0x30)
+        .find_map(|ext| {
+            let parts = walk_sequence(ext.value);
+            let id = parts.first()?;
+            if id.tag != 0x06 || id.value != oid {
                 return None;
             }
-            // Extension's `critical TRUE` (BOOLEAN) precedes the OCTET
-            // STRING; loop continues past it naturally.
-        }
+            // An optional `critical` BOOLEAN sits between the two.
+            parts.iter().find(|part| part.tag == 0x04).map(|p| p.value)
+        })
+}
+
+/// The first URI in the `SubjectAlternativeName` extension (2.5.29.17).
+fn extract_subject_alt_name_uri(extensions: &[u8]) -> Option<String> {
+    let names = read_tlv(extension_value(extensions, &[0x55, 0x1D, 0x11])?)?;
+    if names.tag != 0x30 {
+        return None;
     }
-    None
+    // uniformResourceIdentifier = [6] IA5String (implicit) -> tag 0x86.
+    let uri = walk_sequence(names.value)
+        .into_iter()
+        .find(|name| name.tag == 0x86)?;
+    std::str::from_utf8(uri.value).ok().map(str::to_string)
+}
+
+/// Fulcio's OIDC issuer extension: 1.3.6.1.4.1.57264.1.8, or the older .1.1,
+/// which holds the bare string instead of a DER one.
+fn extract_oidc_issuer(extensions: &[u8]) -> Option<String> {
+    const FULCIO: [u8; 9] = [0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xBF, 0x30, 0x01];
+    let find = |last: u8| extension_value(extensions, &[&FULCIO[..], &[last]].concat());
+    if let Some(value) = find(0x08) {
+        let text = read_tlv(value)?;
+        return der_string_to_utf8(text.tag, text.value);
+    }
+    std::str::from_utf8(find(0x01)?).ok().map(str::to_string)
 }
 
 fn der_string_to_utf8(tag: u8, value: &[u8]) -> Option<String> {
@@ -631,6 +641,7 @@ mod tests {
                 "https://github.com/a/b/.github/workflows/build.yml@refs/tags/v1".into(),
             ),
             issuer_cn: Some("sigstore-intermediate".into()),
+            oidc_issuer: None,
         };
         assert!(id.looks_like_fulcio());
     }
@@ -640,6 +651,7 @@ mod tests {
         let id = SignerIdentity {
             subject_uri: None,
             issuer_cn: Some("DigiCert Inc".into()),
+            oidc_issuer: None,
         };
         assert!(!id.looks_like_fulcio());
     }
@@ -745,7 +757,7 @@ mod tests {
 
     #[test]
     fn bundled_fulcio_intermediate_parses_and_has_p384_spki() {
-        let spki = fulcio_intermediate_spki().expect("bundled PEM should parse");
+        let spki = fulcio_intermediate().expect("bundled PEM should parse");
         // P-384 SEC1 uncompressed: 0x04 || X(48) || Y(48) = 97 bytes
         assert_eq!(spki.point.len(), 97);
         assert_eq!(spki.point[0], 0x04);
@@ -776,8 +788,8 @@ mod tests {
     fn intermediate_verifies_against_bundled_root() {
         // This is the v2.2c end-to-end assertion: the bundled intermediate
         // must cryptographically chain to the bundled root. If this fails,
-        // `fulcio_intermediate_spki()` returns None and every call to
-        // `verify_chain_to_fulcio` surfaces Malformed.
+        // `fulcio_intermediate()` returns None and every call to
+        // `verify_chain_to` surfaces Malformed.
         let loaded = load_verified_intermediate();
         assert!(
             loaded.is_some(),
@@ -792,13 +804,16 @@ mod tests {
             .unwrap()
             .remove(0);
         let map = doc.as_hash().unwrap();
-        assert_eq!(verify_chain_to_fulcio(map), ChainVerdict::NoMaterial);
+        assert_eq!(
+            verify_chain_to(fulcio_intermediate(), map),
+            ChainVerdict::NoMaterial
+        );
     }
 
     #[test]
     fn chain_verify_rejects_synthetic_non_fulcio_cert() {
         // Build a synthetic cert (issuer CN "sigstore-intermediate" — a naming
-        // spoof) and verify_chain_to_fulcio rejects it because the DN bytes
+        // spoof) and verify_chain_to rejects it because the DN bytes
         // don't match the real bundled intermediate.
         use base64::{Engine, engine::general_purpose::STANDARD};
         fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
@@ -863,7 +878,10 @@ mod tests {
         // real bundled Fulcio intermediate's Subject DN is
         // "sigstore.dev / sigstore-intermediate" (two RDNs). Byte comparison
         // fails -> IssuerMismatch.
-        assert_eq!(verify_chain_to_fulcio(map), ChainVerdict::IssuerMismatch);
+        assert_eq!(
+            verify_chain_to(fulcio_intermediate(), map),
+            ChainVerdict::IssuerMismatch
+        );
     }
 
     #[test]

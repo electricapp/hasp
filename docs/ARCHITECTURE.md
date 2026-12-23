@@ -40,12 +40,12 @@ can extend or replace built-in audit rules on a per-action basis.
   │                   │              │  + per-run auth      │
   │                   │              │                      │
   │  Reads YAML files │              │  Serves:             │
-  │  Parses workflows │              │   VERIFY owner/repo  │
+  │  Parses workflows │              │   COMMIT_SIGNALS     │
   │  Extracts refs    │              │   RESOLVE tag->SHA   │
   │  Static audit     │              │   FIND_TAG SHA->tag  │
-  │                   │              │   DEFAULT_BRANCH     │
+  │                   │              │   REPO_INFO          │
   │  Outputs:         │              │   REACHABLE (compare)│
-  │   ScanPayload     │              │   SIGNED (gpg check) │
+  │   ScanPayload     │              │   and four more      │
   │   via stdout IPC  │              └──────────┬───────────┘
   └───────────────────┘                         │
                                       loopback TCP only
@@ -222,14 +222,25 @@ Verifier -> Launcher:  HASP_VERIFY_V1 magic header
 
 Verifier <-> Proxy:    Loopback TCP, one request per connection
                        shared-secret authenticated
-                       VERIFY, RESOLVE, FIND_TAG, REPO_INFO,
-                       REACHABLE, SIGNED, COMMIT_DATE,
-                       TAG_DATE, GET_ACTION_YML, COMPARE,
+                       COMMIT_SIGNALS, RESOLVE, FIND_TAG,
+                       REPO_INFO, REACHABLE, TAG_DATE,
+                       GET_ACTION_YML, COMPARE,
                        GET_ATTESTATION commands
 ```
 
-Regular commands cap responses at 4 KiB; `GET_ATTESTATION` opts into a
-256 KiB cap on the client side because SLSA bundles are multi-KB.
+Regular commands cap responses at 4 KiB, `COMPARE` at 16 KiB, and
+`GET_ACTION_YML` and `GET_ATTESTATION` at 8 MiB.
+
+Both sides work on up to 6 requests at a time, and the verifier reports findings
+in the order of the refs whatever order the answers arrive in. The proxy keeps
+every answer for the rest of the run, so a URL is fetched once. Temporary
+failures (5xx, 429, dropped connections) are retried twice, honouring
+`Retry-After`, with all attempts inside one `--timeout`.
+
+A question GitHub could not answer is never turned into a verdict. The proxy
+sends back one of a fixed set of reasons, and the check is reported as "could not
+check" at its own level: a check set to `deny` fails the run. This includes
+running out of the 300 API calls. Only a rejected token stops the run (exit 2).
 
 ## Dependencies
 
@@ -242,7 +253,7 @@ async runtimes.
 | `yaml-rust2`     | YAML parsing (pure Rust)                                      |
 | `mimalloc`       | Hardened allocator with guard pages and free-memory scrubbing |
 | `rustls`         | Custom TLS verifier for GitHub SPKI pinning                   |
-| `rustls-webpki`  | Staged for future full X.509 chain walks                      |
+| `rustls-webpki`  | The validated TLS path that certificate pins are checked against                      |
 | `webpki-roots`   | Mozilla root store bundled for rustls                         |
 | `ureq`           | Blocking HTTP client (rustls TLS)                             |
 | `ring`           | ECDSA P-256/P-384 for SLSA DSSE + Fulcio chain verification   |
