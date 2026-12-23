@@ -63,12 +63,12 @@ pub(crate) fn verify_all_with_api(
         slots.push(slot);
     }
 
-    let statuses = parallel_map(&unique, |action_ref| {
+    let checked = parallel_map(&unique, |action_ref| {
         check_ref(client, action_ref).or_else(|err| {
             if Failure::of(&err) == Some(Failure::Auth) {
                 Err(err)
             } else {
-                Ok(unchecked(&err, action_ref))
+                Ok((unchecked(&err, action_ref), None))
             }
         })
     })
@@ -78,9 +78,11 @@ pub(crate) fn verify_all_with_api(
     Ok(refs
         .iter()
         .zip(slots)
-        .map(|(action_ref, slot)| VerificationResult {
-            action_ref: action_ref.clone(),
-            status: statuses[slot].clone(),
+        .map(|(action_ref, slot)| {
+            let (status, tag) = checked[slot].clone();
+            let mut action_ref = action_ref.clone();
+            action_ref.comment_version = tag.or(action_ref.comment_version);
+            VerificationResult { action_ref, status }
         })
         .collect())
 }
@@ -95,7 +97,12 @@ fn unchecked(err: &Error, action_ref: &ActionRef) -> VerificationStatus {
     }
 }
 
-fn check_ref(client: &impl Api, action_ref: &ActionRef) -> Result<VerificationStatus> {
+/// The status of one ref, and the tag its version comment stands for if that
+/// is not the comment itself.
+fn check_ref(
+    client: &impl Api,
+    action_ref: &ActionRef,
+) -> Result<(VerificationStatus, Option<String>)> {
     let ActionRef {
         owner,
         repo,
@@ -104,23 +111,32 @@ fn check_ref(client: &impl Api, action_ref: &ActionRef) -> Result<VerificationSt
     } = action_ref;
     if action_ref.ref_kind == RefKind::Mutable {
         let resolved = client.resolve_tag(owner, repo, ref_str)?;
-        return Ok(VerificationStatus::MutableRef { resolved });
+        return Ok((VerificationStatus::MutableRef { resolved }, None));
     }
     if !client.get_commit_signals(owner, repo, ref_str)?.exists {
-        return Ok(VerificationStatus::NotFound);
+        return Ok((VerificationStatus::NotFound, None));
     }
     let Some(version) = &action_ref.comment_version else {
-        return Ok(VerificationStatus::Verified);
+        return Ok((VerificationStatus::Verified, None));
     };
-    let tag_resolves_to = client.resolve_tag(owner, repo, version)?;
+    let mut tag_resolves_to = client.resolve_tag(owner, repo, version)?;
+    // A comment may leave out the `v` that the tag has.
+    let tag = if tag_resolves_to.is_none() && version.starts_with(|c: char| c.is_ascii_digit()) {
+        let prefixed = format!("v{version}");
+        tag_resolves_to = client.resolve_tag(owner, repo, &prefixed)?;
+        tag_resolves_to.is_some().then_some(prefixed)
+    } else {
+        None
+    };
     if tag_resolves_to.as_ref() == Some(ref_str) {
-        return Ok(VerificationStatus::Verified);
+        return Ok((VerificationStatus::Verified, tag));
     }
-    Ok(VerificationStatus::CommentMismatch {
-        comment_version: version.clone(),
+    let status = VerificationStatus::CommentMismatch {
+        comment_version: tag.clone().unwrap_or_else(|| version.clone()),
         tag_resolves_to,
         pinned_version: client.find_tag_for_sha(owner, repo, ref_str),
-    })
+    };
+    Ok((status, tag))
 }
 
 pub(crate) fn skip_verify(refs: &[ActionRef]) -> Vec<VerificationResult> {
@@ -220,5 +236,33 @@ mod tests {
         let results = verify_all_with_api(&api, &refs).unwrap();
         assert!(results.iter().map(|r| &r.action_ref).eq(refs.iter()));
         assert_eq!(api.count("signals"), 5);
+    }
+
+    #[test]
+    fn a_comment_may_leave_out_the_v_of_a_tag() {
+        let api = FakeApi {
+            tags: ["v1.2.3", "4.5.6"]
+                .map(|tag| (tag.to_string(), SHA.to_string()))
+                .into(),
+            ..FakeApi::default()
+        };
+        for (comment, tag, verified) in [
+            ("v1.2.3", "v1.2.3", true),
+            ("1.2.3", "v1.2.3", true),
+            ("4.5.6", "4.5.6", true),
+            ("v4.5.6", "v4.5.6", false),
+            ("9.9.9", "9.9.9", false),
+        ] {
+            let refs = [pinned("acme/a", SHA, Some(comment))];
+            let result = verify_all_with_api(&api, &refs).unwrap().remove(0);
+            assert_eq!(
+                result.status == VerificationStatus::Verified,
+                verified,
+                "{comment}"
+            );
+            // Later checks look the tag up by this name.
+            let version = result.action_ref.comment_version;
+            assert_eq!(version.as_deref(), Some(tag), "{comment}");
+        }
     }
 }
