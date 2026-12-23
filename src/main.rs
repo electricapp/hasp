@@ -662,46 +662,30 @@ fn sha_changes(
     changes
 }
 
-/// Run compare API calls for each unique `(owner, repo, old_sha, new_sha)` pair.
+/// Run compare API calls for each unique `(owner, repo, old_sha, new_sha)`.
 fn run_compare_for_changes(
-    client: &impl github::Api,
+    client: &(impl github::Api + Sync),
     changes: &[scanner::ActionRefChange],
 ) -> Vec<github::CompareResult> {
-    if changes.is_empty() {
-        return Vec::new();
-    }
+    let mut seen = HashSet::new();
+    let unique: Vec<_> = changes
+        .iter()
+        .filter(|c| seen.insert((&c.owner, &c.repo, &c.old_sha, &c.new_sha)))
+        .collect();
+    let compared = github::parallel_map(&unique, |c| {
+        client.compare_commits(&c.owner, &c.repo, &c.old_sha, &c.new_sha)
+    });
 
-    // Deduplicate by (owner, repo, old_sha, new_sha) using references
-    let mut seen: HashSet<(&str, &str, &str, &str)> = HashSet::new();
     let mut results = Vec::new();
-
-    for change in changes {
-        let key = (
-            change.owner.as_str(),
-            change.repo.as_str(),
-            change.old_sha.as_str(),
-            change.new_sha.as_str(),
-        );
-        if !seen.insert(key) {
-            continue;
-        }
-
-        match client.compare_commits(
-            &change.owner,
-            &change.repo,
-            &change.old_sha,
-            &change.new_sha,
-        ) {
+    for (change, result) in unique.iter().zip(compared) {
+        match result {
             Ok(result) => results.push(result),
-            Err(e) => {
-                eprintln!(
-                    "hasp: warning: compare API failed for {}/{}: {e}",
-                    change.owner, change.repo
-                );
-            }
+            Err(e) => eprintln!(
+                "hasp: warning: compare API failed for {}/{}: {e}",
+                change.owner, change.repo
+            ),
         }
     }
-
     results
 }
 

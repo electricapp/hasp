@@ -18,7 +18,7 @@ pub(crate) use client::{
     create_github_download_agent, pre_resolve_api,
 };
 pub(crate) use failure::Failure;
-pub(crate) use parallel::WORKERS;
+pub(crate) use parallel::{WORKERS, parallel_map};
 pub(crate) use provenance::check_provenance_with_api;
 pub(crate) use transitive::scan_transitive_with_api;
 pub(crate) use verify::{VerificationResult, VerificationStatus, skip_verify, verify_all_with_api};

@@ -1101,7 +1101,12 @@ impl Api for Client {
                     .map(Some);
             }
         }
-        Ok(None)
+        // The runner also accepts a directory with just a Dockerfile, and runs
+        // it as if this were its metadata.
+        let file = path.map_or_else(|| "Dockerfile".into(), |path| format!("{path}/Dockerfile"));
+        let url = api_url(&format!("repos/{owner}/{repo}/contents/{file}?ref={sha}"));
+        let dockerfile = self.get(&url, &[404], MAX_RESPONSE_BYTES)?;
+        Ok(dockerfile.map(|_| "runs:\n  using: docker\n  image: Dockerfile\n".to_string()))
     }
 
     fn compare_commits(
@@ -1429,6 +1434,21 @@ mod tests {
             let signals = client.get_commit_signals("a", "b", SHA).unwrap();
             assert_eq!(signals.commit_date.as_deref(), Some(new));
         }
+    }
+
+    #[test]
+    fn a_dockerfile_alone_is_an_action() {
+        let (client, github) = start(9, LONG, |url, _| {
+            if url.contains("/contents/tools/Dockerfile") {
+                reply(200, "{}")
+            } else {
+                reply(404, "{}")
+            }
+        });
+        let found = client.get_action_yml("a", "b", Some("tools"), SHA).unwrap();
+        assert!(found.unwrap().contains("using: docker"), "a docker action");
+        assert_eq!(client.get_action_yml("a", "b", None, SHA).unwrap(), None);
+        assert_eq!(github.requests().len(), 6);
     }
 
     #[test]

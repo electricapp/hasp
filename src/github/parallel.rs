@@ -9,7 +9,7 @@ pub(crate) const WORKERS: usize = 6;
 
 /// Apply `f` to every item on up to [`WORKERS`] threads. Results come back in
 /// input order whatever order the work finished in.
-pub(super) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let work = || {
         let mut done = Vec::new();
