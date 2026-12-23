@@ -1,14 +1,14 @@
 use crate::audit::{AuditFinding, Check, Severity, TrustLists};
 use crate::policy::CheckLevel;
-use crate::scanner::{RefKind, UsesRef, parse_uses};
+use crate::scanner::{RefKind, UsesRef, is_digest_pinned_image, parse_uses};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use yaml_rust2::Yaml;
 
 use super::client::Api;
 use super::json::{
-    key_post, key_post_entrypoint, key_pre, key_pre_entrypoint, key_run, key_runs, key_steps,
-    key_uses, key_using,
+    key_image, key_post, key_post_entrypoint, key_pre, key_pre_entrypoint, key_run, key_runs,
+    key_steps, key_uses,
 };
 use super::parallel::parallel_map;
 use super::provenance::unchecked_finding;
@@ -111,8 +111,7 @@ impl PinnedAction {
 
 struct ActionMetadata {
     profile: ActionExecutionProfile,
-    /// Mutable nested `uses:` entries, as written.
-    mutable: Vec<RemoteActionUse>,
+    mutable: Vec<MutableDependency>,
     pinned: Vec<PinnedAction>,
 }
 
@@ -162,22 +161,14 @@ fn load_metadata(client: &impl Api, action: &PinnedAction) -> Metadata {
 
     let mut metadata = ActionMetadata {
         profile: parse_action_execution_profile(&doc),
-        mutable: Vec::new(),
+        mutable: mutable_image(&doc).into_iter().collect(),
         pinned: Vec::new(),
     };
     for uses in crate::scanner::parse_composite_uses(&yaml) {
-        let Some(nested) = parse_remote_action_use(&uses) else {
-            continue;
-        };
-        if nested.ref_kind == RefKind::FullSha {
-            metadata.pinned.push(PinnedAction {
-                owner: nested.owner,
-                repo: nested.repo,
-                path: nested.path,
-                sha: nested.ref_str,
-            });
-        } else {
-            metadata.mutable.push(nested);
+        match parse_dependency(&uses) {
+            Some(Dependency::Pinned(action)) => metadata.pinned.push(action),
+            Some(Dependency::Mutable(dependency)) => metadata.mutable.push(dependency),
+            None => {}
         }
     }
     Ok(metadata)
@@ -272,11 +263,12 @@ fn scan_root(
                         nested.target
                     ),
                     detail: format!(
-                        "Pinned action `{target}@{}` contains composite step `uses: {}`.{via} \
-                         Nested action dependencies should also be pinned to full 40-character \
-                         SHAs to prevent upstream retagging or branch moves.",
+                        "Pinned action `{target}@{}` declares `{}`.{via} What that refers to can \
+                         be changed without changing the pinned commit. An action should pin its \
+                         own dependencies: actions to a full commit SHA, images to an @sha256 \
+                         digest.",
                         action.short_sha(),
-                        nested.original
+                        nested.declared_as
                     ),
                     is_warning: root.transitive_level.is_warn(),
                 });
@@ -379,7 +371,7 @@ fn parse_action_execution_profile(doc: &Yaml) -> ActionExecutionProfile {
         ..ActionExecutionProfile::default()
     };
 
-    if runs.get(key_using()).and_then(|value| value.as_str()) != Some("composite") {
+    if !crate::scanner::is_composite(runs) {
         return profile;
     }
 
@@ -417,53 +409,67 @@ fn format_action_target(owner: &str, repo: &str, path: Option<&str>) -> String {
     )
 }
 
-#[derive(Debug)]
-struct RemoteActionUse {
-    owner: String,
-    repo: String,
-    path: Option<String>,
-    ref_str: String,
-    ref_kind: RefKind,
-    original: String,
-    target: String,
+/// The action a nested step uses, or `None` for images and local paths.
+/// Something an action runs besides its own files.
+enum Dependency {
+    Pinned(PinnedAction),
+    Mutable(MutableDependency),
 }
 
-/// The action a nested step uses, or `None` for images and local paths.
-fn parse_remote_action_use(uses: &str) -> Option<RemoteActionUse> {
-    let (owner, repo, path, git_ref) = match parse_uses(uses) {
-        UsesRef::Docker(_) | UsesRef::Local(_) => return None,
-        UsesRef::Remote(action) => (action.owner, action.repo, action.path, action.git_ref),
-        // Not a pin that can be followed, so report it as a mutable one.
-        UsesRef::Unrecognized(_) => {
-            return Some(RemoteActionUse {
-                owner: String::new(),
-                repo: String::new(),
-                path: None,
-                ref_str: String::new(),
-                ref_kind: RefKind::Mutable,
-                original: uses.to_string(),
-                target: uses.to_string(),
-            });
-        }
+/// A dependency of an action that can change without the action changing.
+struct MutableDependency {
+    target: String,
+    /// The line that declares it, as written.
+    declared_as: String,
+}
+
+/// Read a composite step's `uses:`. `None` if there is nothing to pin.
+fn parse_dependency(uses: &str) -> Option<Dependency> {
+    let mutable = |target: String| {
+        Some(Dependency::Mutable(MutableDependency {
+            target,
+            declared_as: format!("uses: {uses}"),
+        }))
     };
-    let is_sha = git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit());
-    Some(RemoteActionUse {
-        target: format_action_target(owner, repo, path.as_deref()),
-        owner: owner.to_string(),
-        repo: repo.to_string(),
-        path,
-        // Lowercase SHAs for consistent cache lookups
-        ref_str: if is_sha {
-            git_ref.to_ascii_lowercase()
-        } else {
-            git_ref.to_string()
-        },
-        ref_kind: if is_sha {
-            RefKind::FullSha
-        } else {
-            RefKind::Mutable
-        },
-        original: uses.to_string(),
+    match parse_uses(uses) {
+        // Relative to the caller's checkout, not to this action.
+        UsesRef::Local(_) => None,
+        UsesRef::Docker(image) if is_digest_pinned_image(image) => None,
+        // An unrecognized value is not a pin that can be followed.
+        UsesRef::Docker(_) | UsesRef::Unrecognized(_) => mutable(uses.to_string()),
+        UsesRef::Remote(action) => {
+            let sha = action.git_ref;
+            if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return mutable(format_action_target(
+                    action.owner,
+                    action.repo,
+                    action.path.as_deref(),
+                ));
+            }
+            Some(Dependency::Pinned(PinnedAction {
+                owner: action.owner.to_string(),
+                repo: action.repo.to_string(),
+                path: action.path,
+                // Lowercase SHAs for consistent cache lookups
+                sha: sha.to_ascii_lowercase(),
+            }))
+        }
+    }
+}
+
+/// The published image a Docker action runs, if a tag decides which one it is.
+/// An image built from the action's own Dockerfile comes with the action.
+fn mutable_image(doc: &Yaml) -> Option<MutableDependency> {
+    let image = doc
+        .as_hash()?
+        .get(key_runs())?
+        .as_hash()?
+        .get(key_image())?;
+    let image = image.as_str()?;
+    let published = image.strip_prefix("docker://")?;
+    (!is_digest_pinned_image(published)).then(|| MutableDependency {
+        target: image.to_string(),
+        declared_as: format!("image: {image}"),
     })
 }
 
@@ -519,6 +525,35 @@ mod tests {
             scan(&api, &[verified("actions/checkout", 'a')], [DENY, DENY]),
             ["deny: Mutable transitive dependency `evilcorp/pwn` in actions/checkout"]
         );
+    }
+
+    #[test]
+    fn images_an_action_runs_must_be_pinned_by_digest() {
+        let digest = format!("docker://ghcr.io/o/i@sha256:{}", "a".repeat(64));
+        for (runs, reported) in [
+            ("{using: docker, image: 'docker://ghcr.io/o/i:v1'}", true),
+            (&format!("{{using: docker, image: '{digest}'}}"), false),
+            ("{using: docker, image: Dockerfile}", false),
+            (
+                "{using: Composite, steps: [{uses: 'docker://alpine:3'}]}",
+                true,
+            ),
+            (
+                &format!("{{using: composite, steps: [{{uses: '{digest}'}}]}}"),
+                false,
+            ),
+        ] {
+            let mut api = FakeApi::default();
+            let key = format!("actions/checkout@{}", "a".repeat(40));
+            api.action_ymls
+                .insert(key, format!("name: x\nruns: {runs}\n"));
+            let found = scan(
+                &api,
+                &[verified("actions/checkout", 'a')],
+                [DENY, CheckLevel::Off],
+            );
+            assert_eq!(!found.is_empty(), reported, "{runs}: {found:?}");
+        }
     }
 
     #[test]

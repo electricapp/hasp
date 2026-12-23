@@ -41,7 +41,7 @@ yaml_key!(key_pre, "pre");
 yaml_key!(key_post, "post");
 yaml_key!(key_pre_entrypoint, "pre-entrypoint");
 yaml_key!(key_post_entrypoint, "post-entrypoint");
-yaml_key!(key_using, "using");
+yaml_key!(key_image, "image");
 yaml_key!(key_steps, "steps");
 yaml_key!(key_run, "run");
 yaml_key!(key_uses, "uses");

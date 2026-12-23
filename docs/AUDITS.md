@@ -65,6 +65,7 @@ Each of these fails the scan:
 
 What is scanned transitively:
 - Local composite actions (transitively scanned when resolvable)
+- Images that a pinned action runs (`docker://` steps and `runs.image`): reported unless pinned by digest
 - Remote composite actions (transitively audited when metadata is fetchable; default depth 3, configurable via `--max-transitive-depth` or `max-transitive-depth` in `.hasp.yml`). When the depth limit is reached, scanning stops silently for that branch — no warning or error is emitted. Increase the limit if you need deeper visibility into nested dependency chains.
 
 ## Hidden execution audit (`--paranoid`)

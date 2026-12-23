@@ -22,3 +22,8 @@ pub(crate) use parallel::{WORKERS, parallel_map};
 pub(crate) use provenance::{check_provenance_with_api, parse_iso8601_utc};
 pub(crate) use transitive::scan_transitive_with_api;
 pub(crate) use verify::{VerificationResult, VerificationStatus, skip_verify, verify_all_with_api};
+
+/// Whether `value` can be a branch or tag name.
+pub(crate) fn is_git_ref(value: &str) -> bool {
+    validate::git_ref(value).is_ok()
+}

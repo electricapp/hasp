@@ -113,7 +113,7 @@ pub(crate) fn parse_uses(uses: &str) -> UsesRef<'_> {
     if !path.is_empty() && !is_safe_github_subpath(&path) {
         return UsesRef::Unrecognized("path has unexpected characters or is too long to verify");
     }
-    if !is_safe_git_ref(git_ref) {
+    if !crate::github::is_git_ref(git_ref) {
         return UsesRef::Unrecognized("ref is not a commit, tag or branch name hasp can look up");
     }
     UsesRef::Remote(RemoteUses {
@@ -1031,7 +1031,7 @@ fn parse_container_ref(image: &str, file: &Path, kind: ContainerRefKind) -> Opti
     })
 }
 
-fn is_digest_pinned_image(image: &str) -> bool {
+pub(crate) fn is_digest_pinned_image(image: &str) -> bool {
     let Some((_, digest)) = image.rsplit_once("@sha256:") else {
         return false;
     };
@@ -1079,8 +1079,11 @@ fn is_safe_github_subpath(path: &str) -> bool {
             .all(|segment| segment != "." && is_safe_github_component(segment))
 }
 
-fn is_safe_git_ref(name: &str) -> bool {
-    name.len() <= 100 && name.split('/').all(is_safe_github_component)
+/// Whether a `runs:` block is a composite action. The runner ignores case here.
+pub(crate) fn is_composite(runs: &yaml_rust2::yaml::Hash) -> bool {
+    runs.get(key_using())
+        .and_then(Yaml::as_str)
+        .is_some_and(|using| using.eq_ignore_ascii_case("composite"))
 }
 
 pub(crate) fn parse_composite_uses(yaml: &str) -> Vec<String> {
@@ -1096,7 +1099,7 @@ pub(crate) fn parse_composite_uses(yaml: &str) -> Vec<String> {
         return Vec::new();
     };
 
-    if runs.get(key_using()).and_then(|v| v.as_str()) != Some("composite") {
+    if !is_composite(runs) {
         return Vec::new();
     }
 
@@ -1355,7 +1358,14 @@ runs:
         };
         let expected =
             |path: Option<&str>| Some(("o".to_string(), "r".to_string(), path.map(str::to_string)));
-        for uses in ["o/r@v1", "o//r@v1", "/o/r/@v1", "o\\r@v1", "o/\\/r@v1"] {
+        for uses in [
+            "o/r@v1",
+            "o//r@v1",
+            "/o/r/@v1",
+            "o\\r@v1",
+            "o/\\/r@v1",
+            "o/r@v1.0+x",
+        ] {
             assert_eq!(remote(uses), expected(None), "{uses}");
         }
         for uses in ["o/r/a/b@v1", "o/r//a/b/@v1", "o\\r\\a/b@v1"] {
@@ -1373,7 +1383,6 @@ runs:
             "../a",
             "https://github.com/o/r@v1",
             "o/r/a+b@v1",
-            "o/r@v1+x",
             "docker://",
             " o/r@v1",
             "o/r@v 1",
