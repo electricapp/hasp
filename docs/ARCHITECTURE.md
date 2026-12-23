@@ -129,19 +129,21 @@ can extend or replace built-in audit rules on a per-action basis.
        │
        ▼
   ┌──────────────────────────────────────────────────────────────┐
-  │  Phase 1: Landlock V5 deny writes + Seccomp BPF              │
+  │  Phase 1: Landlock V3 deny writes + Seccomp BPF              │
   │                                                              │
   │  Filesystem: read-only (no write, mkdir, symlink, truncate)  │
-  │  Syscalls:   deny execve, execveat, ptrace, process_vm_*     │
+  │  Syscalls:   deny execve, execveat, ptrace, process_vm_*,    │
+  │              pidfd_getfd, keyctl, bpf, io_uring              │
   │  Network:    deny socket/connect/bind/sendmsg (scanner only) │
-  │              verifier/proxy egress narrowed by cgroup-BPF    │
+  │              verifier/proxy: TCP, UDP and Unix sockets only, │
+  │              egress narrowed by cgroup-BPF                   │
   └──────────────────────────────────────────────────────────────┘
        │
        │  ... read YAML, parse, build payloads ...
        │
        ▼
   ┌──────────────────────────────────────────────────────────────┐
-  │  Phase 2: Landlock V5 deny reads                             │
+  │  Phase 2: Landlock V1 deny reads                             │
   │                                                              │
   │  Filesystem: no read, no readdir, no execute                 │
   │  Process is now fully jailed — can only write to stdout      │

@@ -97,7 +97,7 @@ hasp replay --since 2w --format markdown
 hasp --paranoid --oidc-policy aws:./infra/iam/deploy-role-trust.json
 
 # Run a command in a sandboxed environment with proxy-mediated secrets
-hasp exec --manifest .hasp/publish.yml -- npm publish
+hasp exec --manifest .hasp/publish.yml -- ./scripts/publish.sh
 ```
 
 ### Subcommands
