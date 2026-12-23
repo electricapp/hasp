@@ -90,9 +90,8 @@ jobs:
       # libFuzzer but caught on stable Rust every run.
 
       # On Linux, verify the binary runs with the real OS sandbox (no
-      # --allow-unsandboxed). This exercises Landlock + seccomp.  The
-      # egress sandbox (cgroup/BPF) requires CAP_BPF which CI runners
-      # may lack, so the binary is expected to fail gracefully there.
+      # --allow-unsandboxed). A scan without verification uses Landlock and
+      # seccomp; the steps after this one cover the egress sandbox.
       - name: Sandboxed smoke test (Linux only)
         if: matrix.sandbox
         run: |
@@ -106,6 +105,36 @@ jobs:
             echo "::error::hasp exited $code (expected 0 or 1)"
             exit 1
           fi
+
+      # The egress sandbox (cgroup + BPF) needs root, directly or through the
+      # runner's passwordless sudo. hasp refuses to run a step when it can't set
+      # it up, so a runner that lacks it fails here instead of passing unnoticed.
+      - name: Egress sandbox smoke test, as root and not (Linux only)
+        if: matrix.sandbox
+        run: |
+          expect() {
+            local want=$1 code=0
+            shift
+            "$@" || code=$?
+            if [ "$code" -ne "$want" ]; then
+              echo "::error::expected exit $want, got $code from: $*"
+              exit 1
+            fi
+          }
+          expect 0 sudo ./target/release/hasp exec -- true
+          expect 7 sudo ./target/release/hasp exec -- sh -c 'exit 7'
+          expect 0 ./target/release/hasp exec -- true
+          expect 7 ./target/release/hasp exec -- sh -c 'exit 7'
+
+      - name: Egress sandbox tests (Linux only)
+        if: matrix.sandbox
+        run: cargo test --test exec_sandbox -- --ignored
+
+      - name: Egress sandbox tests, as root (Linux only)
+        if: matrix.sandbox
+        run: cargo test --test exec_sandbox -- --ignored
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
 
   # ── Lint the workflow files themselves (YAML + embedded shell) ──
   # shellcheck ships on the runner, so actionlint also checks the inline
