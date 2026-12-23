@@ -201,3 +201,34 @@ fn local_reusable_workflow_is_scanned_transitively() {
     );
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn odd_spellings_of_uses_cannot_pass_unnoticed() {
+    let repo = make_git_repo("odd_uses");
+    for uses in [
+        "evil//repo@main",
+        "evil/repo/sub/@main",
+        "evil\\repo@main",
+        "evil/repo/my dir@main",
+        ".\\.github\\actions\\x",
+    ] {
+        let body = format!(
+            "on: push\npermissions: {{}}\njobs:\n  t:\n    runs-on: x\n    steps:\n      - uses: {uses}\n"
+        );
+        write_workflow(&repo, "w.yml", &body);
+        let o = run(
+            &repo,
+            &[
+                "--dir",
+                ".github/workflows",
+                "--allow-unsandboxed",
+                "--no-verify",
+                "--no-policy",
+            ],
+        );
+        let out = combined(&o);
+        assert!(out.contains("FAIL"), "{uses}: {out}");
+        assert_eq!(o.status.code(), Some(1), "{uses}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&repo);
+}

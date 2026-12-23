@@ -31,6 +31,8 @@ pub(crate) fn print_skipped_refs(skipped: &[SkippedRef]) -> bool {
                 SkippedRefKind::UnresolvedLocalPath | SkippedRefKind::UnsupportedLocalRef => {
                     "local ref"
                 }
+                SkippedRefKind::UnrecognizedUses => "unrecognized uses",
+                SkippedRefKind::UnscannedFile => "unscanned file",
             };
             say!("  FAIL  {kind} `{}`  ({})", r.uses_str, r.detail);
         }

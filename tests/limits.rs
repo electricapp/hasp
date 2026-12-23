@@ -1,5 +1,5 @@
 #![allow(clippy::tests_outside_test_module, clippy::unwrap_used)]
-//! File/ref/size limits, YAML parse errors, symlink & hardlink rejection.
+//! File/ref/size limits, YAML parse errors, symlinks & hard links.
 
 mod common;
 use common::*;
@@ -169,7 +169,7 @@ fn malformed_yaml_does_not_crash() {
 
 #[cfg(unix)]
 #[test]
-fn symlink_in_workflows_dir_is_skipped() {
+fn symlink_out_of_workflows_dir_fails_the_scan() {
     let repo = make_git_repo("symlink");
     write_workflow(
         &repo,
@@ -192,20 +192,21 @@ fn symlink_in_workflows_dir_is_skipped() {
     );
     let out = combined(&o).to_lowercase();
     assert!(
-        out.contains("symlink") || out.contains("skipped"),
-        "expected symlink/skip message: {out}"
+        out.contains("evil.yml") && out.contains("leads outside"),
+        "expected the symlink to be reported: {out}"
     );
+    assert_eq!(o.status.code(), Some(1), "{out}");
     let _ = std::fs::remove_dir_all(&repo);
 }
 
 #[cfg(unix)]
 #[test]
-fn hardlink_in_workflows_dir_is_rejected() {
+fn hard_linked_workflow_is_scanned() {
     let repo = make_git_repo("hardlink");
     let outside = repo.join("outside.yml");
     std::fs::write(
         &outside,
-        "name: X\non: [push]\npermissions: {}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    permissions: { contents: read }\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
+        "name: X\non: [push]\npermissions: {}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    permissions: { contents: read }\n    steps:\n      - uses: actions/checkout@v4\n",
     )
     .unwrap();
     let linked = repo.join(".github/workflows/hardlinked.yml");
@@ -226,10 +227,34 @@ fn hardlink_in_workflows_dir_is_rejected() {
             "--no-policy",
         ],
     );
-    let out = combined(&o).to_lowercase();
+    let out = combined(&o);
     assert!(
-        out.contains("hard link") || out.contains("hardlink") || out.contains("skipped"),
-        "expected hard-link rejection: {out}"
+        out.contains("hardlinked.yml") && out.contains("actions/checkout@v4"),
+        "expected the hard-linked file to be scanned: {out}"
     );
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn deeply_nested_yaml_is_a_clean_error() {
+    let repo = make_git_repo("deep_yaml");
+    let body = format!("x:\n  {}a\n", "- ".repeat(100_000));
+    write_workflow(&repo, "deep.yml", &body);
+    commit_all(&repo, "deep");
+
+    let o = run(
+        &repo,
+        &[
+            "--dir",
+            ".github/workflows",
+            "--allow-unsandboxed",
+            "--no-verify",
+            "--no-policy",
+        ],
+    );
+    let out = combined(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}");
+    assert!(out.contains("levels deep"), "{out}");
     let _ = std::fs::remove_dir_all(&repo);
 }

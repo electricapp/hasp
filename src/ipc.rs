@@ -766,6 +766,8 @@ const fn skipped_ref_kind_token(kind: SkippedRefKind) -> &'static str {
         SkippedRefKind::RemoteReusableWorkflow => "remote_reusable_workflow",
         SkippedRefKind::UnresolvedLocalPath => "unresolved_local_path",
         SkippedRefKind::UnsupportedLocalRef => "unsupported_local_ref",
+        SkippedRefKind::UnrecognizedUses => "unrecognized_uses",
+        SkippedRefKind::UnscannedFile => "unscanned_file",
     }
 }
 
@@ -774,6 +776,8 @@ fn parse_skipped_ref_kind(field: &str) -> Result<SkippedRefKind> {
         "remote_reusable_workflow" => Ok(SkippedRefKind::RemoteReusableWorkflow),
         "unresolved_local_path" => Ok(SkippedRefKind::UnresolvedLocalPath),
         "unsupported_local_ref" => Ok(SkippedRefKind::UnsupportedLocalRef),
+        "unrecognized_uses" => Ok(SkippedRefKind::UnrecognizedUses),
+        "unscanned_file" => Ok(SkippedRefKind::UnscannedFile),
         other => bail!("Unknown skipped ref kind `{other}`"),
     }
 }
