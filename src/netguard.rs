@@ -485,32 +485,41 @@ fn stop_and_migrate(child: &Child, sandbox: &SandboxHandle, protocol: StopProtoc
 fn wait_for_stop(pid: u32) -> Result<StopState> {
     let pid_t = libc::pid_t::try_from(pid)
         .map_err(|_| crate::error::Error::new(format!("PID {pid} exceeds pid_t range")))?;
-    let mut status: libc::c_int = 0;
-    // waitpid() can return EINTR if our process receives a signal while
+    let id = libc::id_t::try_from(pid_t).context("PID does not fit in id_t")?;
+    // waitid() can return EINTR if our process receives a signal while
     // blocked. We don't install signal handlers in the launcher, but a
     // future change might — restart the call rather than failing.
-    let ret = loop {
+    let code = loop {
         // WNOWAIT peeks the child's state WITHOUT consuming it, so the owning
         // `std::process::Child::wait()` can still reap it. Without WNOWAIT we
         // would reap the exit status of a fast-exiting child here, after which
         // Child::wait() fails with ECHILD and any kill()/wait() on the (now
         // freed, possibly recycled) pid could hit an unrelated process.
-        // SAFETY: waitpid is a well-defined Linux syscall. `status` is a
-        // valid mutable pointer to a stack-allocated c_int.
+        //
+        // This must be waitid(): waitpid() rejects WNOWAIT with EINVAL.
+        // SAFETY: an all-zero siginfo_t is a valid value for this plain C
+        // struct, and waitid writes only to the stack-allocated `info`.
         #[allow(unsafe_code)]
-        let r =
-            unsafe { libc::waitpid(pid_t, &raw mut status, libc::WUNTRACED | libc::WNOWAIT) };
+        let (r, info) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let r = libc::waitid(
+                libc::P_PID,
+                id,
+                &raw mut info,
+                libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT,
+            );
+            (r, info)
+        };
         if r < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            bail!("waitpid() failed while preparing sandboxed child: {err}");
+            bail!("waitid() failed while preparing sandboxed child: {err}");
         }
-        break r;
+        break info.si_code;
     };
-    let _ = ret;
-    if libc::WIFSTOPPED(status) {
+    if code == libc::CLD_STOPPED {
         Ok(StopState::Stopped)
     } else {
         // Terminated before we could stop it (fast-exiting/crashing ParentStop
@@ -537,9 +546,10 @@ fn resume_process(pid: u32) -> Result<()> {
 }
 
 // BPF_CGROUP_UNIX_CONNECT was added in Linux 6.7. The libc crate may not
-// define it yet, so we use the raw constant from the kernel UAPI header.
+// define it yet, so we use the raw constant from the kernel UAPI header
+// (`enum bpf_attach_type`; the neighbouring 46 is BPF_TCX_INGRESS).
 #[cfg(target_os = "linux")]
-const BPF_CGROUP_UNIX_CONNECT: u32 = 46;
+const BPF_CGROUP_UNIX_CONNECT: u32 = 49;
 
 /// Attach a BPF program that unconditionally denies all `AF_UNIX` `connect()`
 /// calls on the given cgroup. Prevents access to Docker socket, D-Bus, etc.
@@ -1440,4 +1450,38 @@ fn parse_helper_u32(var: &str) -> Result<u32> {
         .context(format!("{var} not set"))?
         .parse::<u32>()
         .context(format!("{var} is not a valid u32"))
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_stop_reports_stopped_child_and_leaves_it_waitable() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        // SAFETY: signalling a child this test owns and has not reaped.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::kill(pid, libc::SIGSTOP);
+        }
+        assert!(
+            matches!(wait_for_stop(child.id()).unwrap(), StopState::Stopped),
+            "a SIGSTOPped child must be reported as stopped"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn wait_for_stop_does_not_reap_a_child_that_already_exited() {
+        let mut child = Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap();
+        assert!(
+            matches!(wait_for_stop(child.id()).unwrap(), StopState::Exited),
+            "an exited child must be reported as exited"
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
 }
