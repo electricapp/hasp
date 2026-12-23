@@ -1,5 +1,6 @@
 use crate::error::{Context, Result};
 use std::io::Read;
+use std::sync::{Mutex, PoisonError};
 
 /// Holds a secret token XOR-masked with a random pad, reducing the window
 /// during which plaintext sits in memory.  Immediately removes the value
@@ -12,8 +13,9 @@ pub(crate) struct SecureToken {
     masked: Vec<u8>,
     pad: Vec<u8>,
     /// Pre-allocated plaintext buffer — reused across `with_unmasked` calls
-    /// to avoid per-call heap allocation.  Always scrubbed after use.
-    plain_buf: std::cell::UnsafeCell<Vec<u8>>,
+    /// to avoid per-call heap allocation.  Always scrubbed after use.  The lock
+    /// lets threads share one token instead of each holding a copy.
+    plain_buf: Mutex<Vec<u8>>,
 }
 
 /// Maximum secret size when reading from a pipe (64 KiB).
@@ -57,9 +59,7 @@ pub(crate) fn read_trimmed_token_file(path: &std::path::Path) -> Result<String> 
 
 impl SecureToken {
     pub(crate) fn from_env(var: &str) -> Result<Self> {
-        let value = std::env::var(var).context(format!(
-            "${var} not set — GitHub API verification requires a token"
-        ))?;
+        let value = std::env::var(var).context(format!("${var} is not set"))?;
         // SAFETY: hasp is single-threaded at token construction time (before
         // any child processes are spawned), so remove_var has no data races.
         #[allow(unsafe_code)]
@@ -99,7 +99,7 @@ impl SecureToken {
         Self::from_string(value)
     }
 
-    fn from_string(mut value: String) -> Result<Self> {
+    pub(crate) fn from_string(mut value: String) -> Result<Self> {
         let len = value.len();
         // Scrub the plaintext even if pad generation fails — otherwise the
         // secret would be dropped via the normal String destructor without the
@@ -116,7 +116,7 @@ impl SecureToken {
         Ok(Self {
             masked,
             pad,
-            plain_buf: std::cell::UnsafeCell::new(vec![0_u8; len]),
+            plain_buf: Mutex::new(vec![0_u8; len]),
         })
     }
 
@@ -131,11 +131,11 @@ impl SecureToken {
     where
         F: FnOnce(&str) -> R,
     {
-        // SAFETY: SecureToken is not Sync (UnsafeCell prevents it), so only
-        // one thread can access plain_buf at a time. We unmask into the
-        // pre-allocated buffer, use it, then scrub — no aliasing possible.
-        #[allow(unsafe_code)]
-        let buf = unsafe { &mut *self.plain_buf.get() };
+        let mut guard = self
+            .plain_buf
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let buf = &mut *guard;
         xor_into(&self.masked, &self.pad, buf.as_mut_slice());
         let Ok(text) = std::str::from_utf8(buf) else {
             scrub_bytes(buf);
@@ -146,6 +146,7 @@ impl SecureToken {
         };
         let result = f(text);
         scrub_bytes(buf);
+        drop(guard);
         result
     }
 }
@@ -154,9 +155,11 @@ impl Drop for SecureToken {
     fn drop(&mut self) {
         scrub_bytes(&mut self.masked);
         scrub_bytes(&mut self.pad);
-        // SAFETY: We have &mut self, so exclusive access is guaranteed.
-        #[allow(unsafe_code)]
-        scrub_bytes(unsafe { &mut *self.plain_buf.get() });
+        scrub_bytes(
+            self.plain_buf
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 }
 
@@ -319,7 +322,7 @@ mod tests {
         let token = SecureToken {
             masked,
             pad,
-            plain_buf: std::cell::UnsafeCell::new(vec![0_u8; len]),
+            plain_buf: Mutex::new(vec![0_u8; len]),
         };
         token.with_unmasked(|plain| {
             assert_eq!(plain, original);
