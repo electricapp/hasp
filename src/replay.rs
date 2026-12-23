@@ -120,8 +120,11 @@ fn audit_historical_content(
     // Extract refs from the already-parsed doc to avoid re-parsing the file.
     let refs = scanner::extract_action_refs_from_doc(content, &doc, file);
     let docs = [(file.to_path_buf(), doc)];
-    let trust = policy.trust_lists();
-    Some(audit::run(&docs, &refs, &[], &policy.checks, &trust))
+    let (checks, trust) = (policy.scan_checks(), policy.trust_lists());
+    let mut findings = audit::run(&docs, &refs, &[], &checks, &trust);
+    // `file` is already relative to the repo root.
+    policy.apply_to_findings(&mut findings, Path::new(""), false);
+    Some(findings)
 }
 
 fn short(sha: &str) -> &str {
@@ -505,6 +508,29 @@ jobs:
             findings.iter().any(|f| f.title.contains("injection")),
             "expected injection finding, got: {findings:?}"
         );
+    }
+
+    #[test]
+    fn historical_audit_respects_reviewed_exceptions() {
+        let dir = std::env::temp_dir().join(format!("hasp-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".hasp.yml"),
+            "version: 1\nignore:\n  - {check: expression-injection, match: '*', \
+             file: w/ci.yml, reason: reviewed}\n",
+        )
+        .unwrap();
+        let policy = Policy::load(&dir).unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let yaml = "on: push\npermissions: {}\njobs:\n  a:\n    runs-on: x\n    steps:\n      \
+                    - run: echo ${{ github.event.issue.title }}\n";
+        let injections = |file: &str| {
+            let findings = audit_historical_content(yaml, Path::new(file), &policy).unwrap();
+            let of_check = |f: &&AuditFinding| f.check == audit::Check::ExpressionInjection;
+            findings.iter().filter(of_check).count()
+        };
+        assert_eq!(injections("w/ci.yml"), 0);
+        assert_eq!(injections("w/other.yml"), 1);
     }
 
     #[test]

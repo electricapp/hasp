@@ -476,13 +476,14 @@ pub(crate) fn run_tree(args: &crate::cli::Args) -> crate::error::Result<()> {
             crate::policy::Policy::default()
         }
     };
-    let findings = crate::audit::run(
+    let mut findings = crate::audit::run(
         &scan.workflow_docs,
         &scan.action_refs,
         &scan.action_docs,
-        &policy.checks,
+        &policy.scan_checks(),
         &policy.trust_lists(),
     );
+    policy.apply_to_findings(&mut findings, &policy_root, false);
 
     let workflow_files: Vec<PathBuf> = scan.workflow_docs.iter().map(|(p, _)| p.clone()).collect();
 
