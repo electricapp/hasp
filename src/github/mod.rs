@@ -1,16 +1,20 @@
 mod client;
 mod connector;
+mod der;
 mod failure;
 mod json;
 mod parallel;
 mod provenance;
+mod signing_time;
 mod sigstore;
 pub(crate) mod slsa;
 #[cfg(test)]
 pub(crate) mod testing;
 mod transitive;
+mod trust;
 mod validate;
 mod verify;
+mod x509;
 
 pub(crate) use client::{
     Api, COMPARE_FILE_LIMIT, Client, CommitSignals, CompareResult, CompareStatus,

@@ -663,7 +663,7 @@ fn collect_online_signals_with_api<A: crate::github::Api>(
                     match crate::github::slsa::verify_attestation_response(
                         &body, &key.sha, &key.owner, &key.repo,
                     ) {
-                        Ok(crate::github::slsa::AttestationVerdict::Verified { .. }) => Some(true),
+                        Ok(crate::github::slsa::AttestationVerdict::Verified) => Some(true),
                         Ok(_) | Err(_) => Some(false),
                     }
                 }

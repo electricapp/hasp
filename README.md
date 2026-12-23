@@ -18,8 +18,8 @@ execution paths, and supply-chain risks.
   chains (tj-actions / Ultralytics pattern)
 - **OIDC trust-policy linting** — cross-checks AWS/GCP/Azure trust
   policies against the workflows that mint OIDC tokens
-- **SLSA provenance** — full cryptographic verification: DSSE signature +
-  leaf→intermediate→root chain against bundled Sigstore public-good Fulcio
+- **SLSA provenance** — full cryptographic verification: signature, certificate
+  chain, workflow identity, and proof of when it was signed
 - **Cross-repo external artifacts** — flags `curl`/`wget`/`go install`
   pulling unpinned third-party code in `run:` blocks
 - **`hasp diff`** — PR-delta mode surfaces new/fixed findings vs a base
@@ -170,12 +170,10 @@ See [docs/SECURITY.md](docs/SECURITY.md) for the full list. Summary:
 - **Sandbox assertion in `hasp diff`** — integration tests verify the
   delta output is correct but don't assert the Landlock / seccomp / BPF
   layers were actually applied.
-- **Private Fulcio instances** — attestations signed by a private
-  Fulcio will yield `ChainInvalid`. No current mechanism to extend the
-  trusted-issuer allowlist via `.hasp.yml`.
-- **Fulcio rotation** — bundled root + intermediate are valid through
-  2031-10-05. Unplanned Sigstore root rotation before then needs a hasp
-  release.
+- **Other Fulcio instances** — attestations signed by an organization's own Fulcio
+  are reported as coming from an unknown CA. There is no `.hasp.yml` setting for it.
+- **Certificate rotation** — Sigstore's and GitHub's certificates are bundled, so
+  new ones need a hasp release.
 - **Repository identity continuity** — pinning trusted upstreams by
   stable GitHub owner / repository IDs would catch rename-squatting
   attacks. Requires a local cache / baseline file; deferred.

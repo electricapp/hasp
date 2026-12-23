@@ -135,21 +135,23 @@ For every pinned `uses:` SHA that has a GitHub attestation, hasp runs
 full cryptographic verification:
 
 ```
-Leaf cert (P-256 ECDSA_SHA256, fetched from attestation bundle)
-  │ DSSE signature verified against leaf's SubjectPublicKeyInfo
+Statement (the pinned commit, the builder)
+  │ signed by the key in the
   ▼
-Intermediate (P-384, bundled at data/fulcio/intermediate_v1.pem)
-  │ issuer DN byte-compared; ECDSA_P384_SHA384 signature verified
-  ▼
-Root (P-384 self-signed, bundled at data/fulcio/root_v1.pem)
-    Verified at first use via ECDSA_P384_SHA384
+Leaf cert (names the workflow; valid for ten minutes)
+  │ issued by, at the time of signing        time of signing proven by
+  ▼                                          a Rekor entry or an RFC 3161
+Fulcio CAs, up to a root in data/trust/      timestamp, checked against
+                                             keys in data/trust/
 ```
 
 Findings (CRIT unless otherwise):
-- **SignatureInvalid** — DSSE envelope signature does not verify against
-  cert's public key (strongest tampering signal)
-- **ChainInvalid** — leaf cert does not chain to Sigstore public-good
-  Fulcio
+- **SignatureInvalid** — the signature does not match the payload and the cert's
+  key (strongest tampering signal)
+- **ChainInvalid** — the cert names a known CA that did not issue it
+- **UntrustedIssuer** — HIGH; the cert names a CA hasp doesn't know
+- **SigningTime** — HIGH; nothing proves that the signature was made while the
+  cert was valid, or it demonstrably was not
 - **SubjectMismatch** — attestation's `subject.digest.sha1` does not
   bind to the pinned SHA
 - **IdentityMismatch** — HIGH; the signing cert does not name a GitHub
@@ -157,5 +159,5 @@ Findings (CRIT unless otherwise):
 - **UntrustedBuilder** — HIGH; builder.id is neither a GitHub Actions runner
   nor the workflow in the signing cert
 - **UnknownPredicate** — MED; predicateType is not SLSA v0.1, v0.2 or v1
-- **Missing** — MED (warn); no SLSA attestation exists for this SHA. GitHub's
-  own release attestations are mentioned but are not SLSA
+- **Missing** — MED (warn); no SLSA attestation exists for this SHA. If GitHub's
+  own release attestation does, the finding says whether hasp could verify it

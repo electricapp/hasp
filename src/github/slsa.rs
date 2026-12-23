@@ -44,15 +44,19 @@
 //! instead.
 //!
 //! For a repository with immutable releases, the same endpoint returns a
-//! *release* attestation: GitHub's own statement that a tag is a commit, signed
-//! by GitHub's private CA. It is not build provenance and never counts as such.
+//! *release* attestation: GitHub's own signed statement that a tag is a commit.
+//! It is verified too, but it is not build provenance and never counts as such.
 
 use super::json::parse_json_doc;
-use super::sigstore::{self, FulcioSpki, SignerIdentity};
+use super::signing_time::NoTime;
+use super::sigstore::{self, Bundle, Problem};
+use super::trust::{self, Authority};
 use crate::error::{Context, Result};
 use yaml_rust2::Yaml;
 
 const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/";
+/// The identity GitHub signs release attestations with.
+const RELEASE_SIGNER: &str = "https://dotcom.releases.github.com";
 
 /// Known-good GitHub Actions builder prefixes. Provenance can also name the
 /// workflow that ran as its builder; see `is_trusted_builder`.
@@ -61,19 +65,10 @@ const TRUSTED_BUILDER_PREFIXES: &[&str] =
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AttestationVerdict {
-    /// The subject binds to the pinned SHA, the builder is trusted, the DSSE
-    /// signature verifies, and the signing cert chains to Fulcio and names a
-    /// workflow of this repository.
-    ///
-    /// The time of signing is not proven: Fulcio leaves live for ten minutes,
-    /// so telling a signature made in that window from one made later with a
-    /// leaked key takes a transparency log or timestamp, which hasp does not
-    /// check.
-    Verified {
-        workflow_ref: Option<String>,
-        builder_id: String,
-        signer_identity: SignerIdentity,
-    },
+    /// The subject is the pinned SHA, the builder is trusted, and a workflow of
+    /// this repository signed it, with a certificate from a trusted Fulcio that
+    /// was provably valid at that time.
+    Verified,
     /// No attestation was present for this SHA.
     Missing,
     /// Attestation exists but subject's sha1 digest mismatches the pinned SHA.
@@ -82,7 +77,7 @@ pub(crate) enum AttestationVerdict {
         observed: Vec<String>,
     },
     /// Attestation exists and structurally binds the subject/builder, but it
-    /// carries NO verifiable cryptographic material (no cert, no signature, or
+    /// carries NO verifiable cryptographic material (no cert or signature, or
     /// an unsupported key type). It is therefore unsigned and MUST NOT be
     /// treated as verified — an attacker could otherwise publish an unsigned
     /// attestation with an arbitrary subject SHA and a trusted builder id.
@@ -95,28 +90,41 @@ pub(crate) enum AttestationVerdict {
         reason: String,
         expected_repo: String,
     },
-    /// GitHub attests that this commit is an immutable release. Not SLSA, and
-    /// its signature is not verified.
-    ReleaseOnly { tag: Option<String> },
+    /// GitHub attests that this commit is an immutable release. Not SLSA.
+    /// `unverified` says what kept hasp from checking that it was GitHub.
+    ReleaseOnly {
+        tag: Option<String>,
+        unverified: Option<String>,
+    },
+    /// GitHub listed an attestation but left out its contents.
+    NotIncluded,
     /// Attestation exists but the builder identity is not one we trust.
     UntrustedBuilder { builder_id: String },
     /// Attestation exists but the predicateType isn't SLSA v0.2 or v1.
     UnknownPredicate { predicate_type: String },
-    /// Attestation cert was issued by a CA we don't recognise as Fulcio-shaped.
-    /// Carries the best-effort extracted identity so callers can diagnose.
+    /// The certificate names an issuer that hasp has no certificate for.
     UntrustedIssuer {
         issuer_cn: String,
         subject_uri: Option<String>,
     },
-    /// Attestation's DSSE ECDSA signature does not verify against the
-    /// cert's public key. This is the strongest tampering signal.
+    /// The signature does not match the payload and the certificate's key. This
+    /// is the strongest tampering signal.
     SignatureInvalid { reason: String },
-    /// The attestation cert does not chain to the bundled Sigstore
-    /// public-good Fulcio intermediate. Either from a private Fulcio
-    /// instance (extend the trust list) or a forgery attempt.
+    /// The certificate names a trusted CA as its issuer, but that CA did not
+    /// issue it, or not for signing.
     ChainInvalid { reason: String },
+    /// Everything checks out except that the signature cannot be shown to have
+    /// been made while the certificate was valid.
+    SigningTime { reason: String },
     /// We couldn't parse the attestation bundle. Carries the parse error.
     MalformedAttestation(String),
+}
+
+/// Whose signatures count.
+#[derive(Clone, Copy)]
+struct Trust<'a> {
+    sigstore: &'a Authority,
+    github: &'a Authority,
 }
 
 /// Parse the JSON response body from GitHub's attestations endpoint and verify
@@ -128,19 +136,15 @@ pub(crate) fn verify_attestation_response(
     owner: &str,
     repo: &str,
 ) -> Result<AttestationVerdict> {
-    verify_against(
-        sigstore::fulcio_intermediate(),
-        body,
-        expected_sha,
-        owner,
-        repo,
-    )
+    let trust = Trust {
+        sigstore: trust::sigstore(),
+        github: trust::github(),
+    };
+    verify_against(trust, body, expected_sha, owner, repo)
 }
 
-/// `ca` is the CA that has to have issued the signing certs, or `None` if the
-/// bundled one is unusable.
 fn verify_against(
-    ca: Option<&FulcioSpki>,
+    trust: Trust<'_>,
     body: &str,
     expected_sha: &str,
     owner: &str,
@@ -169,8 +173,8 @@ fn verify_against(
     // only shows when there is nothing else to say.
     let mut best_negative: Option<AttestationVerdict> = None;
     for attestation in attestations {
-        match verify_single_attestation(ca, attestation, expected_sha, owner, repo) {
-            Ok(verdict @ AttestationVerdict::Verified { .. }) => {
+        match verify_single_attestation(trust, attestation, expected_sha, owner, repo) {
+            Ok(verdict @ AttestationVerdict::Verified) => {
                 return Ok(verdict);
             }
             Ok(other) => {
@@ -192,31 +196,36 @@ fn verify_against(
 
 const fn verdict_rank(v: &AttestationVerdict) -> u8 {
     match v {
-        AttestationVerdict::SignatureInvalid { .. } => 10,
-        AttestationVerdict::ChainInvalid { .. } => 9,
-        AttestationVerdict::IdentityMismatch { .. } => 8,
-        AttestationVerdict::SubjectMismatch { .. } => 7,
-        AttestationVerdict::UntrustedIssuer { .. } => 6,
-        AttestationVerdict::Unsigned { .. } => 5,
-        AttestationVerdict::UntrustedBuilder { .. } => 4,
-        AttestationVerdict::UnknownPredicate { .. } => 3,
-        AttestationVerdict::MalformedAttestation(_) => 2,
+        AttestationVerdict::SignatureInvalid { .. } => 12,
+        AttestationVerdict::ChainInvalid { .. } => 11,
+        AttestationVerdict::IdentityMismatch { .. } => 10,
+        AttestationVerdict::SubjectMismatch { .. } => 9,
+        AttestationVerdict::SigningTime { .. } => 8,
+        AttestationVerdict::UntrustedIssuer { .. } => 7,
+        AttestationVerdict::Unsigned { .. } => 6,
+        AttestationVerdict::UntrustedBuilder { .. } => 5,
+        AttestationVerdict::UnknownPredicate { .. } => 4,
+        AttestationVerdict::MalformedAttestation(_) => 3,
+        AttestationVerdict::NotIncluded => 2,
         AttestationVerdict::ReleaseOnly { .. } => 1,
-        AttestationVerdict::Verified { .. } | AttestationVerdict::Missing => 0,
+        AttestationVerdict::Verified | AttestationVerdict::Missing => 0,
     }
 }
 
 fn verify_single_attestation(
-    ca: Option<&FulcioSpki>,
+    trust: Trust<'_>,
     attestation: &Yaml,
     expected_sha: &str,
     owner: &str,
     repo: &str,
 ) -> Result<AttestationVerdict> {
-    let statement = match extract_in_toto_statement(attestation)? {
-        Ok(stmt) => stmt,
-        Err(verdict) => return Ok(verdict),
-    };
+    let bundle = &attestation["bundle"];
+    if bundle.as_hash().is_none() && attestation["bundle_url"].as_str().is_some() {
+        return Ok(AttestationVerdict::NotIncluded);
+    }
+    let payload = sigstore::payload(bundle).context("bundle has no readable payload")?;
+    let statement = std::str::from_utf8(&payload).context("the statement is not UTF-8")?;
+    let statement = parse_json_doc(statement).context("the statement is not valid JSON")?;
     let statement_map = statement
         .as_hash()
         .context("in-toto statement was not a JSON object")?;
@@ -234,108 +243,140 @@ fn verify_single_attestation(
     if let Some(mismatch) = check_subject_binding(statement_map, expected_sha) {
         return Ok(mismatch);
     }
+    let bundle = Bundle::parse(bundle);
     if is_release {
-        return Ok(AttestationVerdict::ReleaseOnly {
-            tag: path(statement_map, &["predicate", "tag"])
-                .and_then(Yaml::as_str)
-                .map(str::to_string),
-        });
+        return Ok(verify_release(
+            trust.github,
+            bundle,
+            statement_map,
+            owner,
+            repo,
+        ));
     }
-
-    let bundle = attestation
-        .as_hash()
-        .and_then(|m| field(m, "bundle"))
-        .and_then(Yaml::as_hash)
-        .context("attestation missing `bundle`")?;
-    let identity = sigstore::extract_identity_from_bundle(bundle);
 
     let builder_id = extract_builder_id(statement_map);
-    if !is_trusted_builder(&builder_id, identity.as_ref()) {
+    let signer = bundle
+        .as_ref()
+        .ok()
+        .and_then(|b| b.leaf.subject_uri.as_deref());
+    if !is_trusted_builder(&builder_id, signer) {
         return Ok(AttestationVerdict::UntrustedBuilder { builder_id });
     }
-
-    // If we have a cert and its issuer clearly isn't Fulcio-shaped, treat
-    // that as a distinct verdict rather than lumping it into `ChainInvalid`.
-    if let Some(identity) = identity.as_ref()
-        && identity.issuer_cn.is_some()
-        && !identity.looks_like_fulcio()
-    {
+    // Missing crypto material is not a pass: the attestation proves nothing.
+    let bundle = match bundle {
+        Ok(bundle) => bundle,
+        Err(reason) => {
+            return Ok(AttestationVerdict::Unsigned {
+                reason: reason.to_string(),
+            });
+        }
+    };
+    // Public repositories use Sigstore's Fulcio, private ones GitHub's.
+    let Some(authority) = [trust.sigstore, trust.github]
+        .into_iter()
+        .find(|authority| authority.is_named_by(&bundle.leaf))
+    else {
         return Ok(AttestationVerdict::UntrustedIssuer {
-            issuer_cn: identity.issuer_cn.clone().unwrap_or_default(),
-            subject_uri: identity.subject_uri.clone(),
+            issuer_cn: bundle.leaf.issuer_name(),
+            subject_uri: bundle.leaf.subject_uri,
         });
+    };
+    if let Err(problem) = bundle.verify(authority) {
+        return Ok(problem.into());
     }
-
-    // The signature is checked before the chain so that a tampered payload is
-    // flagged as such even when the chain is also bogus. Missing crypto
-    // material is not a pass: it means the attestation proves nothing.
-    match verify_dsse_signature(bundle) {
-        DsseResult::Verified => {}
-        DsseResult::Invalid(reason) => {
-            return Ok(AttestationVerdict::SignatureInvalid { reason });
-        }
-        DsseResult::NotAttempted => {
-            return Ok(AttestationVerdict::Unsigned {
-                reason: "attestation bundle carries no verifiable DSSE signature \
-                         (missing certificate, signature, or unsupported key type)"
-                    .to_string(),
-            });
-        }
-    }
-    match sigstore::verify_chain_to(ca, bundle) {
-        sigstore::ChainVerdict::VerifiedAgainstFulcio => {}
-        sigstore::ChainVerdict::NoMaterial => {
-            return Ok(AttestationVerdict::Unsigned {
-                reason: "attestation bundle has no certificate chain to verify".to_string(),
-            });
-        }
-        sigstore::ChainVerdict::IssuerMismatch => {
-            return Ok(AttestationVerdict::ChainInvalid {
-                reason: "leaf cert issuer does not match bundled Sigstore \
-                         public-good Fulcio intermediate"
-                    .to_string(),
-            });
-        }
-        sigstore::ChainVerdict::SignatureInvalid => {
-            return Ok(AttestationVerdict::ChainInvalid {
-                reason: "leaf cert's signature does not verify against bundled \
-                         Sigstore public-good Fulcio intermediate"
-                    .to_string(),
-            });
-        }
-        sigstore::ChainVerdict::Malformed(msg) => {
-            return Ok(AttestationVerdict::MalformedAttestation(msg));
-        }
-    }
-
-    match check_identity(identity, owner, repo) {
-        Ok(signer_identity) => Ok(AttestationVerdict::Verified {
-            workflow_ref: extract_workflow_ref(statement_map),
-            builder_id,
-            signer_identity,
-        }),
-        Err(reason) => Ok(AttestationVerdict::IdentityMismatch {
+    Ok(match check_identity(&bundle, owner, repo) {
+        Ok(()) => AttestationVerdict::Verified,
+        Err(reason) => AttestationVerdict::IdentityMismatch {
             reason,
             expected_repo: format!("{owner}/{repo}"),
-        }),
+        },
+    })
+}
+
+impl From<Problem> for AttestationVerdict {
+    fn from(problem: Problem) -> Self {
+        match problem {
+            Problem::BadSignature => Self::SignatureInvalid {
+                reason: "it was not made by the key in the bundle's certificate".to_string(),
+            },
+            Problem::BadCertificate => Self::ChainInvalid {
+                reason: "the CA that the certificate names as its issuer did not issue it for \
+                         signing attestations"
+                    .to_string(),
+            },
+            Problem::NoTime(NoTime::Outside) => Self::SigningTime {
+                reason: "it was signed at a time when its certificate was not valid".to_string(),
+            },
+            Problem::NoTime(NoTime::Unproven) => Self::SigningTime {
+                reason: "it has no transparency log entry or timestamp that hasp can verify, so \
+                         it may have been signed long after its certificate expired"
+                    .to_string(),
+            },
+        }
     }
+}
+
+/// Check that a release attestation comes from GitHub and is about this
+/// repository. Its subject has been checked already.
+fn verify_release(
+    github: &Authority,
+    bundle: std::result::Result<Bundle, &'static str>,
+    statement: &yaml_rust2::yaml::Hash,
+    owner: &str,
+    repo: &str,
+) -> AttestationVerdict {
+    let text = |key| path(statement, &["predicate", key]).and_then(Yaml::as_str);
+    let release = |unverified: Option<String>| AttestationVerdict::ReleaseOnly {
+        tag: text("tag").map(str::to_string),
+        unverified,
+    };
+    let bundle = match bundle {
+        Ok(bundle) => bundle,
+        Err(reason) => return release(Some(reason.to_string())),
+    };
+    if !github.is_named_by(&bundle.leaf) {
+        return release(Some(format!(
+            "it was signed under `{}`, which this version of hasp does not know",
+            bundle.leaf.issuer_name()
+        )));
+    }
+    match bundle.verify(github) {
+        Ok(()) => {}
+        // GitHub changes its timestamp certificate about twice a year.
+        Err(Problem::NoTime(NoTime::Unproven)) => {
+            return release(Some(
+                "this version of hasp does not know who timestamped it".to_string(),
+            ));
+        }
+        Err(problem) => return problem.into(),
+    }
+    if bundle.leaf.subject_uri.as_deref() != Some(RELEASE_SIGNER) {
+        return AttestationVerdict::IdentityMismatch {
+            reason: "it claims to describe a GitHub release, but it is not GitHub's release \
+                     service that signed it"
+                .to_string(),
+            expected_repo: format!("{owner}/{repo}"),
+        };
+    }
+    // Not an alarm: a repository can have been renamed since.
+    let named = text("repository").unwrap_or("no repository");
+    if !named.eq_ignore_ascii_case(&format!("{owner}/{repo}")) {
+        return release(Some(format!("it names `{named}`")));
+    }
+    release(None)
 }
 
 /// Require the signing cert to name a GitHub Actions workflow of `owner/repo`.
 /// Anything missing or unreadable is a mismatch, with the reason as the error.
-fn check_identity(
-    identity: Option<SignerIdentity>,
-    owner: &str,
-    repo: &str,
-) -> std::result::Result<SignerIdentity, String> {
-    let identity = identity.ok_or("the identity in its certificate cannot be read")?;
-    let Some(uri) = identity.subject_uri.as_deref() else {
+fn check_identity(bundle: &Bundle, owner: &str, repo: &str) -> std::result::Result<(), String> {
+    let Some(uri) = bundle.leaf.subject_uri.as_deref() else {
         return Err("its certificate names no workflow (it has no URI identity)".to_string());
     };
-    if !identity.is_github_actions() {
+    if !bundle.is_from_github_actions() {
         return Err(format!(
             "its certificate for `{uri}` was issued on the word of `{}`, not GitHub Actions",
-            identity
+            bundle
+                .leaf
                 .oidc_issuer
                 .as_deref()
                 .unwrap_or("an unnamed issuer")
@@ -346,7 +387,7 @@ fn check_identity(
             "its certificate names the workflow `{uri}`, which does not belong to `{owner}/{repo}`"
         ));
     }
-    Ok(identity)
+    Ok(())
 }
 
 fn field<'a>(map: &'a yaml_rust2::yaml::Hash, key: &str) -> Option<&'a Yaml> {
@@ -375,134 +416,6 @@ fn san_uri_matches_repo(subject_uri: &str, owner: &str, repo: &str) -> bool {
         (Some(o), Some(r)) => o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo),
         _ => false,
     }
-}
-
-#[derive(Debug)]
-enum DsseResult {
-    Verified,
-    /// Bundle lacks crypto material (e.g. legacy shape with no cert) so we
-    /// can't attempt verification. Signal to caller that this is a gap, not
-    /// a failure.
-    NotAttempted,
-    /// Signature was present but failed to verify against the cert's key.
-    Invalid(String),
-}
-
-/// Verify the DSSE envelope's `ECDSA_P256_SHA256` signature against the
-/// attestation cert's `SubjectPublicKeyInfo`. DSSE v1 PAE is:
-///   `"DSSEv1" SP LEN(payloadType) SP payloadType SP LEN(payload) SP payload`
-/// where SP = 0x20 and LEN is ASCII-decimal byte length.
-fn verify_dsse_signature(bundle: &yaml_rust2::yaml::Hash) -> DsseResult {
-    let Some(envelope) = bundle
-        .get(&Yaml::String("dsseEnvelope".to_string()))
-        .and_then(Yaml::as_hash)
-    else {
-        return DsseResult::NotAttempted;
-    };
-
-    let Some(payload_type) = envelope
-        .get(&Yaml::String("payloadType".to_string()))
-        .and_then(Yaml::as_str)
-    else {
-        return DsseResult::NotAttempted;
-    };
-    let Some(payload_b64) = envelope
-        .get(&Yaml::String("payload".to_string()))
-        .and_then(Yaml::as_str)
-    else {
-        return DsseResult::NotAttempted;
-    };
-    let Ok(payload_bytes) = sigstore_base64(payload_b64) else {
-        return DsseResult::Invalid("base64 decode failed for DSSE payload".into());
-    };
-
-    let Some(first_sig) = envelope
-        .get(&Yaml::String("signatures".to_string()))
-        .and_then(Yaml::as_vec)
-        .and_then(|arr| arr.first())
-        .and_then(Yaml::as_hash)
-    else {
-        return DsseResult::NotAttempted;
-    };
-    let Some(sig_b64) = first_sig
-        .get(&Yaml::String("sig".to_string()))
-        .and_then(Yaml::as_str)
-    else {
-        return DsseResult::NotAttempted;
-    };
-    let Ok(sig_bytes) = sigstore_base64(sig_b64) else {
-        return DsseResult::Invalid("base64 decode failed for DSSE signature".into());
-    };
-
-    let Some(pubkey) = sigstore::extract_spki_ec_point_from_bundle(bundle) else {
-        return DsseResult::NotAttempted;
-    };
-
-    // PAE computation.
-    let mut pae: Vec<u8> = Vec::with_capacity(32 + payload_type.len() + payload_bytes.len());
-    pae.extend_from_slice(b"DSSEv1 ");
-    pae.extend_from_slice(payload_type.len().to_string().as_bytes());
-    pae.push(b' ');
-    pae.extend_from_slice(payload_type.as_bytes());
-    pae.push(b' ');
-    pae.extend_from_slice(payload_bytes.len().to_string().as_bytes());
-    pae.push(b' ');
-    pae.extend_from_slice(&payload_bytes);
-
-    let verifier =
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, pubkey);
-    match verifier.verify(&pae, &sig_bytes) {
-        Ok(()) => DsseResult::Verified,
-        Err(_) => {
-            DsseResult::Invalid("ECDSA_P256_SHA256 verification failed for DSSE envelope".into())
-        }
-    }
-}
-
-fn sigstore_base64(s: &str) -> Result<Vec<u8>> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    STANDARD
-        .decode(s.trim())
-        .or_else(|_| {
-            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-            URL_SAFE_NO_PAD.decode(s.trim())
-        })
-        .map_err(|e| crate::error::Error::new(format!("base64 decode failed: {e}")))
-}
-
-/// Decode the DSSE payload into an in-toto Statement Yaml. The outer `Result`
-/// carries hard errors; the inner `Result` distinguishes a well-formed
-/// statement from a malformed-bundle verdict.
-fn extract_in_toto_statement(
-    attestation: &Yaml,
-) -> Result<std::result::Result<Yaml, AttestationVerdict>> {
-    let Some(bundle) = attestation
-        .as_hash()
-        .and_then(|m| m.get(&Yaml::String("bundle".to_string())))
-        .and_then(Yaml::as_hash)
-    else {
-        return Ok(Err(AttestationVerdict::MalformedAttestation(
-            "attestation missing `bundle`".to_string(),
-        )));
-    };
-    let Some(envelope) = bundle
-        .get(&Yaml::String("dsseEnvelope".to_string()))
-        .and_then(Yaml::as_hash)
-    else {
-        return Ok(Err(AttestationVerdict::MalformedAttestation(
-            "bundle missing `dsseEnvelope`".to_string(),
-        )));
-    };
-    let payload_b64 = envelope
-        .get(&Yaml::String("payload".to_string()))
-        .and_then(Yaml::as_str)
-        .context("dsseEnvelope missing `payload`")?;
-    let decoded = base64_decode(payload_b64).context("dsseEnvelope.payload is not valid base64")?;
-    let statement_text = std::str::from_utf8(&decoded)
-        .context("dsseEnvelope.payload did not decode to valid UTF-8")?;
-    parse_json_doc(statement_text)
-        .context("dsseEnvelope.payload was not valid JSON")
-        .map(Ok)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -581,21 +494,6 @@ fn extract_builder_id(statement_map: &yaml_rust2::yaml::Hash) -> String {
         .to_string()
 }
 
-fn extract_workflow_ref(statement_map: &yaml_rust2::yaml::Hash) -> Option<String> {
-    path(
-        statement_map,
-        &[
-            "predicate",
-            "buildDefinition",
-            "externalParameters",
-            "workflow",
-            "ref",
-        ],
-    )
-    .and_then(Yaml::as_str)
-    .map(str::to_string)
-}
-
 fn is_slsa_provenance_predicate(predicate_type: &str) -> bool {
     matches!(
         predicate_type,
@@ -608,28 +506,11 @@ fn is_slsa_provenance_predicate(predicate_type: &str) -> bool {
 /// A GitHub runner, or the very workflow the signing cert was issued to. The
 /// second is not taken on the attestation's word: the cert is verified, and has
 /// to belong to the action's repository, before anything counts as `Verified`.
-fn is_trusted_builder(id: &str, signer: Option<&SignerIdentity>) -> bool {
+fn is_trusted_builder(id: &str, signer: Option<&str>) -> bool {
     TRUSTED_BUILDER_PREFIXES
         .iter()
         .any(|prefix| id.starts_with(prefix))
-        || signer
-            .and_then(|signer| signer.subject_uri.as_deref())
-            .is_some_and(|workflow| workflow == id)
-}
-
-/// Minimal base64 decoder — we already depend on the `base64` crate elsewhere
-/// (Sigstore cert chain in selfcheck), so reuse it.
-fn base64_decode(s: &str) -> Result<Vec<u8>> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    // DSSE envelopes are canonical base64 but tolerate padding differences.
-    STANDARD
-        .decode(s.trim())
-        .or_else(|_| {
-            // Some producers emit URL-safe base64 without padding.
-            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-            URL_SAFE_NO_PAD.decode(s.trim())
-        })
-        .map_err(|e| crate::error::Error::new(format!("base64 decode failed: {e}")))
+        || signer == Some(id)
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
@@ -637,9 +518,8 @@ fn base64_decode(s: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::super::testing::certs::{
-        Key, certificate, name, oidc_issuer, oidc_issuer_v1, san_email, san_uri,
-    };
+    use super::super::testing::attest::{Attestation, Issuer};
+    use super::super::testing::certs::{oidc_issuer, oidc_issuer_v1, san_email, san_uri};
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -766,53 +646,13 @@ mod tests {
     const GITHUB: &str = "https://token.actions.githubusercontent.com";
     const RUNNER: &str = "https://github.com/actions/runner/github-hosted";
 
-    /// A stand-in for Fulcio with a key the tests hold.
-    struct Ca {
-        key: Key,
-        spki: FulcioSpki,
-    }
-
-    impl Ca {
-        const NAME: &str = "sigstore-intermediate";
-
-        fn new() -> Self {
-            let key = Key::new(true);
-            let spki = FulcioSpki {
-                point: key.point(),
-                subject: name(Self::NAME),
-            };
-            Self { key, spki }
-        }
-
-        /// An attestation listing with one bundle: `statement`, signed by a leaf
-        /// with these extensions.
-        fn attest(&self, statement: &str, extensions: &[Vec<u8>]) -> String {
-            let leaf = Key::new(false);
-            let cert = certificate("leaf", &leaf, Self::NAME, &self.key, extensions);
-            let payload_type = "application/vnd.in-toto+json";
-            let pae = format!(
-                "DSSEv1 {} {payload_type} {} {statement}",
-                payload_type.len(),
-                statement.len()
-            );
-            format!(
-                r#"{{"attestations": [{{"bundle": {{
-                    "dsseEnvelope": {{
-                        "payloadType": "{payload_type}",
-                        "payload": "{}",
-                        "signatures": [{{"sig": "{}"}}]
-                    }},
-                    "verificationMaterial": {{"certificate": {{"rawBytes": "{}"}}}}
-                }}}}]}}"#,
-                STANDARD.encode(statement),
-                STANDARD.encode(leaf.sign(pae.as_bytes())),
-                STANDARD.encode(cert),
-            )
-        }
-
-        fn verify(&self, body: &str) -> AttestationVerdict {
-            verify_against(Some(&self.spki), body, SHA, "a", "b").unwrap()
-        }
+    fn verify(issuer: &Issuer, attestation: &Attestation) -> AttestationVerdict {
+        let nobody = Authority::new(Vec::new(), Vec::new(), Vec::new());
+        let trust = Trust {
+            sigstore: &issuer.authority(),
+            github: &nobody,
+        };
+        verify_against(trust, &attestation.listing(), SHA, "a", "b").unwrap()
     }
 
     fn statement(version: &str, predicate: &str) -> String {
@@ -831,7 +671,7 @@ mod tests {
 
     #[test]
     fn a_workflow_of_the_repository_can_vouch_for_a_commit() {
-        let ca = Ca::new();
+        let ca = Issuer::new();
         for extensions in [
             [san_uri(WORKFLOW), oidc_issuer(GITHUB)],
             [san_uri(WORKFLOW), oidc_issuer_v1(GITHUB)],
@@ -840,18 +680,14 @@ mod tests {
                 oidc_issuer(&format!("{GITHUB}/some-enterprise")),
             ],
         ] {
-            let verdict = ca.verify(&ca.attest(&v1(RUNNER), &extensions));
-            assert!(
-                matches!(&verdict, AttestationVerdict::Verified { signer_identity, .. }
-                    if signer_identity.subject_uri.as_deref() == Some(WORKFLOW)),
-                "{verdict:?}"
-            );
+            let verdict = verify(&ca, &ca.attest(&v1(RUNNER), &extensions));
+            assert_eq!(verdict, AttestationVerdict::Verified);
         }
     }
 
     #[test]
     fn any_other_identity_cannot() {
-        let ca = Ca::new();
+        let ca = Issuer::new();
         let other = "https://github.com/evil/x/.github/workflows/x.yml@refs/heads/main";
         for (extensions, reason) in [
             (
@@ -882,7 +718,7 @@ mod tests {
                 "evil.example",
             ),
         ] {
-            let verdict = ca.verify(&ca.attest(&v1(RUNNER), &extensions));
+            let verdict = verify(&ca, &ca.attest(&v1(RUNNER), &extensions));
             let AttestationVerdict::IdentityMismatch { reason: got, .. } = &verdict else {
                 panic!("{reason}: got {verdict:?}");
             };
@@ -892,7 +728,7 @@ mod tests {
 
     #[test]
     fn reads_the_builder_of_every_supported_version() {
-        let ca = Ca::new();
+        let ca = Issuer::new();
         let extensions = [san_uri(WORKFLOW), oidc_issuer(GITHUB)];
         let v02 =
             |builder: &str| statement("v0.2", &format!(r#"{{"builder": {{"id": "{builder}"}}}}"#));
@@ -904,9 +740,9 @@ mod tests {
             (v1(WORKFLOW), true),
             (v1(&WORKFLOW.replace("x.yml", "y.yml")), false),
         ] {
-            let verdict = ca.verify(&ca.attest(&statement, &extensions));
+            let verdict = verify(&ca, &ca.attest(&statement, &extensions));
             assert_eq!(
-                matches!(verdict, AttestationVerdict::Verified { .. }),
+                matches!(verdict, AttestationVerdict::Verified),
                 trusted,
                 "{verdict:?}"
             );
@@ -915,7 +751,7 @@ mod tests {
 
     #[test]
     fn statements_may_escape_non_ascii_text() {
-        let ca = Ca::new();
+        let ca = Issuer::new();
         let predicate = format!(
             r#"{{"note": "\ud83d\ude80", "runDetails": {{"builder": {{"id": "{RUNNER}"}}}}}}"#
         );
@@ -923,80 +759,184 @@ mod tests {
             &statement("v1", &predicate),
             &[san_uri(WORKFLOW), oidc_issuer(GITHUB)],
         );
-        assert!(matches!(
-            ca.verify(&body),
-            AttestationVerdict::Verified { .. }
-        ));
+        assert_eq!(verify(&ca, &body), AttestationVerdict::Verified);
     }
 
     #[test]
     fn a_good_signature_from_another_ca_is_not_enough() {
-        let body = Ca::new().attest(&v1(RUNNER), &[san_uri(WORKFLOW), oidc_issuer(GITHUB)]);
+        let made = Issuer::new().attest(&v1(RUNNER), &[san_uri(WORKFLOW), oidc_issuer(GITHUB)]);
+        // One with the same name, and the real ones.
         assert!(matches!(
-            Ca::new().verify(&body),
+            verify(&Issuer::new(), &made),
             AttestationVerdict::ChainInvalid { .. }
         ));
         assert!(matches!(
-            verify_attestation_response(&body, SHA, "a", "b").unwrap(),
-            AttestationVerdict::ChainInvalid { .. }
+            verify_attestation_response(&made.listing(), SHA, "a", "b").unwrap(),
+            AttestationVerdict::UntrustedIssuer { .. }
         ));
     }
 
     #[test]
     fn flags_tampered_payload_as_signature_invalid() {
-        let ca = Ca::new();
-        let body = ca.attest(&v1(RUNNER), &[san_uri(WORKFLOW), oidc_issuer(GITHUB)]);
+        let ca = Issuer::new();
+        let mut made = ca.attest(&v1(RUNNER), &[san_uri(WORKFLOW), oidc_issuer(GITHUB)]);
         // Same subject and a builder that is trusted too, so that only the
         // signature can tell.
-        let tampered = body.replace(
-            &STANDARD.encode(v1(RUNNER)),
-            &STANDARD.encode(v1(&format!("{RUNNER}2"))),
-        );
-        assert_ne!(body, tampered);
+        made.payload = v1(&format!("{RUNNER}2")).into_bytes();
         assert!(matches!(
-            ca.verify(&tampered),
+            verify(&ca, &made),
             AttestationVerdict::SignatureInvalid { .. }
         ));
     }
 
-    /// What GitHub returned on 2026-12-23 for the commit behind
-    /// actions/attest-build-provenance v4.2.2, without its timestamp and
-    /// download link.
+    #[test]
+    fn the_time_of_signing_has_to_be_proven() {
+        let ca = Issuer::new();
+        let made = ca.attest(&v1(RUNNER), &[san_uri(WORKFLOW), oidc_issuer(GITHUB)]);
+        let mut without = made.clone();
+        without.log_entry = None;
+        let mut late = made;
+        late.log_entry = Some(ca.log(&late, Issuer::SIGNED + 3600));
+        for (made, reason) in [(without, "no transparency log entry"), (late, "not valid")] {
+            let verdict = verify(&ca, &made);
+            assert!(
+                matches!(&verdict, AttestationVerdict::SigningTime { reason: got } if got.contains(reason)),
+                "{verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_attestation_that_is_only_linked_is_not_called_malformed() {
+        let listing = r#"{"attestations": [{"bundle": null, "bundle_url": "https://x"}]}"#;
+        assert_eq!(
+            verify_attestation_response(listing, SHA, "a", "b").unwrap(),
+            AttestationVerdict::NotIncluded
+        );
+    }
+
+    // ── Attestations that GitHub really returned ────────────────────────
+    //
+    // Without their inclusion proofs and download links.
+
+    /// astral-sh/uv 0.14.0, from December 2026. The workflow is the builder.
+    const SLSA_2026: &str = include_str!("../../tests/fixtures/attestations/slsa_2026.json");
+    const SLSA_2026_SUBJECT: &str =
+        "d7c493a1847c558b3b238c28b7dd9cb21a7594c954c6acb7132fcaae3088568b";
+    /// cli/cli v2.50.0, from May 2024. The runner is the builder.
+    const SLSA_2024: &str = include_str!("../../tests/fixtures/attestations/slsa_2024.json");
+    const SLSA_2024_SUBJECT: &str =
+        "115e1a18695fcc2e060711207f0c297f1cca8b76dd1d9cd0cf071f69ccac7422";
+    /// The commit behind actions/attest-build-provenance v4.2.2, August 2026.
     const RELEASE: &str = include_str!("../../tests/fixtures/attestations/github_release.json");
     const RELEASE_SHA: &str = "4d101475d8b20a2381f78447822ac1eab6504dd8";
 
     #[test]
-    fn a_release_attestation_is_recognized_but_is_not_slsa() {
-        let verify = |sha| {
-            verify_attestation_response(RELEASE, sha, "actions", "attest-build-provenance").unwrap()
-        };
-        assert_eq!(
-            verify(RELEASE_SHA),
-            AttestationVerdict::ReleaseOnly {
-                tag: Some("v4.2.2".into())
+    fn real_provenance_is_verified_only_as_it_is() {
+        for (listing, subject, owner, repo) in [
+            (SLSA_2026, SLSA_2026_SUBJECT, "astral-sh", "uv"),
+            (SLSA_2024, SLSA_2024_SUBJECT, "cli", "cli"),
+        ] {
+            let verify = |listing: &str, owner: &str| {
+                verify_attestation_response(listing, subject, owner, repo).unwrap()
+            };
+            assert_eq!(verify(listing, owner), AttestationVerdict::Verified);
+            assert!(matches!(
+                verify(listing, "someone-else"),
+                AttestationVerdict::IdentityMismatch { .. }
+            ));
+
+            // Every part of the evidence for the time counts.
+            let entry = &parse_json_doc(listing).unwrap()["attestations"][0]["bundle"]["verificationMaterial"]
+                ["tlogEntries"][0];
+            let text = |value: &Yaml| value.as_str().unwrap().to_string();
+            let time = text(&entry["integratedTime"]);
+            let later = (time.parse::<i64>().unwrap() + 1).to_string();
+            for (part, changed) in [
+                (time, later),
+                (text(&entry["logIndex"]), "1".to_string()),
+                (
+                    text(&entry["logId"]["keyId"]),
+                    text(&entry["logId"]["keyId"]).replace('N', "M"),
+                ),
+                (
+                    text(&entry["inclusionPromise"]["signedEntryTimestamp"]),
+                    "MAAA".to_string(),
+                ),
+            ] {
+                let tampered = listing.replace(&part, &changed);
+                assert_ne!(tampered, listing, "{part}");
+                assert!(
+                    matches!(
+                        verify(&tampered, owner),
+                        AttestationVerdict::SigningTime { .. }
+                    ),
+                    "{part}"
+                );
             }
-        );
+        }
+    }
+
+    #[test]
+    fn a_log_entry_for_another_attestation_proves_nothing() {
+        let entry_of = |listing: &str| {
+            let start = listing.find("\"tlogEntries\"").unwrap();
+            let end = start + listing[start..].find("\n     ]").unwrap();
+            listing[start..end].to_string()
+        };
+        let swapped = SLSA_2026.replace(&entry_of(SLSA_2026), &entry_of(SLSA_2024));
+        assert_ne!(swapped, SLSA_2026);
         assert!(matches!(
-            verify(SHA),
-            AttestationVerdict::SubjectMismatch { .. }
+            verify_attestation_response(&swapped, SLSA_2026_SUBJECT, "astral-sh", "uv").unwrap(),
+            AttestationVerdict::SigningTime { .. }
         ));
     }
 
     #[test]
-    fn verifies_the_signature_of_a_real_bundle() {
-        let doc = parse_json_doc(RELEASE).unwrap();
-        let attestations = field(doc.as_hash().unwrap(), "attestations").unwrap();
-        let first = attestations.as_vec().unwrap()[0].as_hash().unwrap();
-        let bundle = field(first, "bundle").and_then(Yaml::as_hash).unwrap();
-        assert!(matches!(
-            verify_dsse_signature(bundle),
-            DsseResult::Verified
-        ));
-        // Signed by GitHub's own CA, not by Sigstore's.
+    fn a_release_attestation_is_verified_but_is_not_slsa() {
+        let verify = |listing: &str, sha, repo| {
+            verify_attestation_response(listing, sha, "Actions", repo).unwrap()
+        };
+        let release = |unverified: Option<&str>| AttestationVerdict::ReleaseOnly {
+            tag: Some("v4.2.2".into()),
+            unverified: unverified.map(str::to_string),
+        };
+        let repo = "attest-build-provenance";
+        assert_eq!(verify(RELEASE, RELEASE_SHA, repo), release(None));
         assert_eq!(
-            sigstore::verify_chain_to(sigstore::fulcio_intermediate(), bundle),
-            sigstore::ChainVerdict::IssuerMismatch
+            verify(RELEASE, RELEASE_SHA, "renamed"),
+            release(Some("it names `actions/attest-build-provenance`"))
         );
+        assert!(matches!(
+            verify(RELEASE, SHA, repo),
+            AttestationVerdict::SubjectMismatch { .. }
+        ));
+
+        let bundle = &parse_json_doc(RELEASE).unwrap()["attestations"][0]["bundle"];
+        let text = |value: &Yaml| value.as_str().unwrap().to_string();
+        let stamp = text(
+            &bundle["verificationMaterial"]["timestampVerificationData"]["rfc3161Timestamps"][0]["signedTimestamp"],
+        );
+        let payload = text(&bundle["dsseEnvelope"]["payload"]);
+        // Any changed byte of what it says (the time and the hash), of its
+        // signed attributes or of its signature spoils a timestamp. The offsets
+        // are those of this one, from `openssl asn1parse`.
+        let good = STANDARD.decode(&stamp).unwrap();
+        for index in (72..241).chain(347..608).chain(622..good.len()) {
+            let mut bad = good.clone();
+            bad[index] ^= 0x01;
+            let listing = RELEASE.replace(&stamp, &STANDARD.encode(bad));
+            let verdict = verify(&listing, RELEASE_SHA, repo);
+            assert_ne!(verdict, release(None), "byte {index}");
+        }
+        let other = String::from_utf8(STANDARD.decode(&payload).unwrap()).unwrap();
+        let other = other.replace("\"tag\":\"v4.2.2\"", "\"tag\":\"v9.9.9\"");
+        let listing = RELEASE.replace(&payload, &STANDARD.encode(&other));
+        assert_ne!(listing, RELEASE, "the statement should have changed");
+        assert!(matches!(
+            verify(&listing, RELEASE_SHA, repo),
+            AttestationVerdict::SignatureInvalid { .. }
+        ));
     }
 
     #[test]

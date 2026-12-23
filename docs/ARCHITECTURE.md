@@ -258,7 +258,7 @@ async runtimes.
 | `rustls-webpki`  | The validated TLS path that certificate pins are checked against                      |
 | `webpki-roots`   | Mozilla root store bundled for rustls                         |
 | `ureq`           | Blocking HTTP client (rustls TLS)                             |
-| `ring`           | ECDSA P-256/P-384 for SLSA DSSE + Fulcio chain verification   |
+| `ring`           | ECDSA for attestations, their certs, log entries, timestamps  |
 | `sha1`           | Git blob hashing for workflow integrity checks                |
 | `sha2`           | SHA-256 for `--self-check` and SHA-256 git repositories       |
 | `base64`         | Sigstore certificate parsing in `--self-check`                |
@@ -269,7 +269,11 @@ async runtimes.
 
 | File                                      | Purpose                                                        |
 | ----------------------------------------- | -------------------------------------------------------------- |
-| `data/fulcio/root_v1.pem`                 | Sigstore public-good Fulcio root (P-384 self-signed)           |
-| `data/fulcio/intermediate_v1.pem`         | Fulcio intermediate; verified against root at first use        |
+| `data/trust/sigstore_signing.pem`         | Fulcio CAs of Sigstore's public instance                       |
+| `data/trust/sigstore_timestamping.pem`    | Its timestamp authority                                        |
+| `data/trust/sigstore_rekor.pem`           | Key of its transparency log                                    |
+| `data/trust/github_signing.pem`           | GitHub's Fulcio CAs (releases, private repositories)           |
+| `data/trust/github_timestamping.pem`      | GitHub's timestamp authority, current and past                 |
 
-Both expire 2031-10-05. Rotation before then ships as a hasp release.
+All of it comes from `gh attestation trusted-root`. New certs ship with a hasp
+release; see SECURITY.md for what happens in the meantime.

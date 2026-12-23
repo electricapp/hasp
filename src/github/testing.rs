@@ -198,7 +198,7 @@ pub(crate) mod certs {
         out
     }
 
-    fn seq(children: &[&[u8]]) -> Vec<u8> {
+    pub(crate) fn seq(children: &[&[u8]]) -> Vec<u8> {
         tlv(0x30, &children.concat())
     }
 
@@ -242,7 +242,7 @@ pub(crate) mod certs {
             seq(&[&algorithm, &tlv(0x03, &[&[0], &*self.point()].concat())])
         }
 
-        fn signature_algorithm(&self) -> Vec<u8> {
+        pub(crate) fn signature_algorithm(&self) -> Vec<u8> {
             let hash = if self.p384 { 0x03 } else { 0x02 };
             seq(&[&tlv(
                 0x06,
@@ -257,32 +257,43 @@ pub(crate) mod certs {
         tlv(0x31, &attribute)
     }
 
-    fn extension(oid: &[u8], value: &[u8]) -> Vec<u8> {
-        seq(&[&tlv(0x06, oid), &tlv(0x04, value)])
+    pub(crate) fn extension(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+        let flag = if critical {
+            tlv(0x01, &[0xFF])
+        } else {
+            Vec::new()
+        };
+        seq(&[&tlv(0x06, oid), &flag, &tlv(0x04, value)])
+    }
+
+    /// What the key is for, as OIDs.
+    pub(crate) fn purpose(oids: &[&[u8]]) -> Vec<u8> {
+        let oids: Vec<Vec<u8>> = oids.iter().map(|oid| tlv(0x06, oid)).collect();
+        extension(&[0x55, 0x1D, 0x25], false, &tlv(0x30, &oids.concat()))
     }
 
     pub(crate) fn san_uri(uri: &str) -> Vec<u8> {
-        extension(SAN, &seq(&[&tlv(0x86, uri.as_bytes())]))
+        extension(SAN, true, &seq(&[&tlv(0x86, uri.as_bytes())]))
     }
 
     pub(crate) fn san_email(address: &str) -> Vec<u8> {
-        extension(SAN, &seq(&[&tlv(0x81, address.as_bytes())]))
+        extension(SAN, true, &seq(&[&tlv(0x81, address.as_bytes())]))
     }
 
     pub(crate) fn san_dns(host: &str) -> Vec<u8> {
-        extension(SAN, &seq(&[&tlv(0x82, host.as_bytes())]))
+        extension(SAN, false, &seq(&[&tlv(0x82, host.as_bytes())]))
     }
 
     pub(crate) fn oidc_issuer(issuer: &str) -> Vec<u8> {
-        extension(OIDC_ISSUER_V2, &tlv(0x0C, issuer.as_bytes()))
+        extension(OIDC_ISSUER_V2, false, &tlv(0x0C, issuer.as_bytes()))
     }
 
     pub(crate) fn oidc_issuer_v1(issuer: &str) -> Vec<u8> {
-        extension(OIDC_ISSUER_V1, issuer.as_bytes())
+        extension(OIDC_ISSUER_V1, false, issuer.as_bytes())
     }
 
     pub(crate) fn is_ca() -> Vec<u8> {
-        extension(BASIC_CONSTRAINTS, &seq(&[&tlv(0x01, &[0xFF])]))
+        extension(BASIC_CONSTRAINTS, true, &seq(&[&tlv(0x01, &[0xFF])]))
     }
 
     /// A v3 certificate for `key`, valid from 2020 to 2049.
@@ -293,7 +304,19 @@ pub(crate) mod certs {
         issuer_key: &Key,
         extensions: &[Vec<u8>],
     ) -> Vec<u8> {
-        let validity = seq(&[&tlv(0x17, b"200101000000Z"), &tlv(0x17, b"491231235959Z")]);
+        let (from, to) = ("200101000000Z", "491231235959Z");
+        valid(from, to, (subject, key), (issuer, issuer_key), extensions)
+    }
+
+    /// The same, with its validity.
+    pub(crate) fn valid(
+        from: &str,
+        to: &str,
+        (subject, key): (&str, &Key),
+        (issuer, issuer_key): (&str, &Key),
+        extensions: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let validity = seq(&[&tlv(0x17, from.as_bytes()), &tlv(0x17, to.as_bytes())]);
         let tbs = seq(&[
             &tlv(0xA0, &tlv(0x02, &[2])),
             &tlv(0x02, &[1]),
@@ -310,5 +333,137 @@ pub(crate) mod certs {
             &issuer_key.signature_algorithm(),
             &tlv(0x03, &signature),
         ])
+    }
+}
+
+/// Attestations signed by a stand-in for Sigstore.
+pub(super) mod attest {
+    use super::super::trust::{Authority, LogKey};
+    use super::super::x509::Certificate;
+    use super::certs::{Key, certificate, is_ca, purpose, valid};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    pub(in crate::github) struct Issuer {
+        ca: Key,
+        log: Key,
+    }
+
+    #[derive(Clone)]
+    pub(in crate::github) struct Attestation {
+        pub(in crate::github) payload: Vec<u8>,
+        signature: Vec<u8>,
+        certificate: Vec<u8>,
+        /// JSON.
+        pub(in crate::github) log_entry: Option<String>,
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+    }
+
+    impl Issuer {
+        const NAME: &str = "stand-in CA";
+        /// Certificates are valid for ten minutes around this time.
+        pub(in crate::github) const SIGNED: i64 = 1_750_000_000;
+
+        pub(in crate::github) fn new() -> Self {
+            Self {
+                ca: Key::new(true),
+                log: Key::new(false),
+            }
+        }
+
+        pub(in crate::github) fn authority(&self) -> Authority {
+            let root = certificate(Self::NAME, &self.ca, Self::NAME, &self.ca, &[is_ca()]);
+            Authority::new(
+                vec![Certificate::parse(&root).expect("own certificate")],
+                Vec::new(),
+                vec![LogKey::new(&self.log.spki()).expect("own key")],
+            )
+        }
+
+        /// `statement`, signed by a leaf with these extensions and logged.
+        pub(in crate::github) fn attest(
+            &self,
+            statement: &str,
+            extensions: &[Vec<u8>],
+        ) -> Attestation {
+            let leaf = Key::new(false);
+            let code_signing = purpose(&[&[0x2B, 6, 1, 5, 5, 7, 3, 3]]);
+            let payload_type = "application/vnd.in-toto+json";
+            let signed = format!(
+                "DSSEv1 {} {payload_type} {} {statement}",
+                payload_type.len(),
+                statement.len()
+            );
+            let mut attestation = Attestation {
+                payload: statement.as_bytes().to_vec(),
+                signature: leaf.sign(signed.as_bytes()),
+                certificate: valid(
+                    "250615150500Z",
+                    "250615151500Z",
+                    ("leaf", &leaf),
+                    (Self::NAME, &self.ca),
+                    &[extensions, &[code_signing]].concat(),
+                ),
+                log_entry: None,
+            };
+            attestation.log_entry = Some(self.log(&attestation, Self::SIGNED));
+            attestation
+        }
+
+        /// A log entry for `attestation` made at `time`.
+        pub(in crate::github) fn log(&self, attestation: &Attestation, time: i64) -> String {
+            let pem = format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                STANDARD.encode(&attestation.certificate)
+            );
+            let body = STANDARD.encode(format!(
+                r#"{{"apiVersion":"0.0.1","kind":"dsse","spec":{{"payloadHash":{{"algorithm":"sha256","value":"{}"}},"signatures":[{{"signature":"{}","verifier":"{}"}}]}}}}"#,
+                hex(&Sha256::digest(&attestation.payload)),
+                STANDARD.encode(&attestation.signature),
+                STANDARD.encode(pem)
+            ));
+            let id = Sha256::digest(self.log.spki());
+            let signed = format!(
+                r#"{{"body":"{body}","integratedTime":{time},"logID":"{}","logIndex":7}}"#,
+                hex(&id)
+            );
+            format!(
+                r#"{{"logIndex": "7", "logId": {{"keyId": "{}"}}, "integratedTime": "{time}",
+                    "inclusionPromise": {{"signedEntryTimestamp": "{}"}},
+                    "canonicalizedBody": "{body}"}}"#,
+                STANDARD.encode(id),
+                STANDARD.encode(self.log.sign(signed.as_bytes()))
+            )
+        }
+    }
+
+    impl Attestation {
+        /// What GitHub would answer if this was the only one.
+        pub(in crate::github) fn listing(&self) -> String {
+            format!(
+                r#"{{"attestations": [{{"bundle": {{
+                    "dsseEnvelope": {{
+                        "payloadType": "application/vnd.in-toto+json",
+                        "payload": "{}",
+                        "signatures": [{{"sig": "{}"}}]
+                    }},
+                    "verificationMaterial": {{
+                        "certificate": {{"rawBytes": "{}"}},
+                        "tlogEntries": [{}]
+                    }}
+                }}}}]}}"#,
+                STANDARD.encode(&self.payload),
+                STANDARD.encode(&self.signature),
+                STANDARD.encode(&self.certificate),
+                self.log_entry.as_deref().unwrap_or_default()
+            )
+        }
     }
 }

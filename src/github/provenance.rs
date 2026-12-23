@@ -571,8 +571,11 @@ impl Subject<'_> {
         }
         match slsa {
             Err(reason) => self.unchecked(Check::SlsaAttestation, level, reason),
-            Ok(AttestationVerdict::Missing | AttestationVerdict::ReleaseOnly { .. })
-                if self.trusted_owner => {}
+            Ok(
+                AttestationVerdict::Missing
+                | AttestationVerdict::ReleaseOnly { .. }
+                | AttestationVerdict::NotIncluded,
+            ) if self.trusted_owner => {}
             Ok(verdict) => emit_slsa_finding(
                 verdict,
                 self.result,
@@ -622,18 +625,33 @@ fn emit_slsa_finding(
     let is_warning = level.is_warn();
     let file = result.action_ref.file.clone();
     match verdict {
-        AttestationVerdict::Verified { .. } => {}
+        AttestationVerdict::Verified => {}
         AttestationVerdict::Missing => {
             findings.push(slsa_missing_finding(
                 &file, target, short_sha, None, is_warning,
             ));
         }
-        AttestationVerdict::ReleaseOnly { tag } => findings.push(slsa_missing_finding(
-            &file,
+        AttestationVerdict::ReleaseOnly { tag, unverified } => {
+            let release = (tag.as_deref().unwrap_or("unnamed"), unverified.as_deref());
+            findings.push(slsa_missing_finding(
+                &file,
+                target,
+                short_sha,
+                Some(release),
+                is_warning,
+            ));
+        }
+        AttestationVerdict::NotIncluded => findings.push(unchecked_finding(
+            Check::SlsaAttestation,
+            level,
             target,
+            &file,
             short_sha,
-            Some(tag.as_deref().unwrap_or("unnamed")),
-            is_warning,
+            "GitHub's answer has only a link to the attestation, and it leads to a storage \
+             service that hasp's sandbox does not reach",
+        )),
+        AttestationVerdict::SigningTime { reason } => findings.push(slsa_signing_time_finding(
+            &file, target, short_sha, reason, is_warning,
         )),
         AttestationVerdict::UntrustedIssuer {
             issuer_cn,
@@ -695,13 +713,13 @@ fn slsa_untrusted_issuer_finding(
         target: Some(target.to_string()),
         file: file.to_path_buf(),
         severity: Severity::High,
-        title: format!("SLSA attestation for {target} issued by non-Fulcio CA"),
+        title: format!("SLSA attestation for {target} issued by an unknown CA"),
         detail: format!(
-            "The attestation bundle's cert was issued by `{issuer_cn}`, which does not \
-             match Sigstore's public Fulcio CA. Workflow identity in the cert: {}. If \
-             this is intentional (private Fulcio instance), extend hasp's trusted-issuer \
-             allowlist. Otherwise treat this as a tampered or misissued attestation.",
-            subject_uri.unwrap_or("<not extracted>")
+            "The attestation's certificate was issued by `{issuer_cn}`. That is not a CA of \
+             Sigstore's public instance or of GitHub that this version of hasp knows. Identity \
+             in the certificate: {}. A newer hasp may know it, if GitHub or Sigstore has \
+             changed CAs. Otherwise it is from a private Fulcio instance, or forged.",
+            subject_uri.unwrap_or("<none>")
         ),
         is_warning,
     }
@@ -730,6 +748,29 @@ fn slsa_signature_invalid_finding(
     }
 }
 
+fn slsa_signing_time_finding(
+    file: &std::path::Path,
+    target: &str,
+    short_sha: &str,
+    reason: &str,
+    is_warning: bool,
+) -> AuditFinding {
+    AuditFinding {
+        check: Check::SlsaAttestation,
+        target: Some(target.to_string()),
+        file: file.to_path_buf(),
+        severity: Severity::High,
+        title: format!("SLSA attestation for {target} has no valid signing time"),
+        detail: format!(
+            "The attestation for {short_sha} in {target} is signed, but {reason}. The \
+             certificates behind these signatures are valid for ten minutes, so without proof \
+             that it was signed in that time, someone who got hold of an old key could have \
+             made it."
+        ),
+        is_warning,
+    }
+}
+
 fn slsa_chain_invalid_finding(
     file: &std::path::Path,
     target: &str,
@@ -744,11 +785,8 @@ fn slsa_chain_invalid_finding(
         severity: Severity::Critical,
         title: format!("SLSA attestation for {target} cert chain is invalid"),
         detail: format!(
-            "Cert-chain validation failed for {short_sha} in {target}: {reason}. \
-             The attestation's leaf cert does not demonstrably originate from the \
-             Sigstore public-good Fulcio CA. If this is from a private Fulcio \
-             instance, extend hasp's bundled trust material (data/fulcio/). \
-             Otherwise treat as a misissued or forged attestation."
+            "Cert-chain validation failed for {short_sha} in {target}: {reason}. Treat this \
+             attestation as forged or misissued."
         ),
         is_warning,
     }
@@ -812,16 +850,21 @@ fn slsa_missing_finding(
     file: &std::path::Path,
     target: &str,
     short_sha: &str,
-    release_tag: Option<&str>,
+    release: Option<(&str, Option<&str>)>,
     is_warning: bool,
 ) -> AuditFinding {
-    let recorded = release_tag.map_or_else(String::new, |tag| {
-        format!(
-            " GitHub does have a release attestation, which records that the immutable release \
-             `{tag}` is this commit. It says nothing about the build, and hasp does not verify \
-             its signature."
-        )
-    });
+    let recorded = match release {
+        None => String::new(),
+        Some((tag, None)) => format!(
+            " GitHub does confirm, in a signed release attestation that hasp verified, that the \
+             immutable release `{tag}` is this commit. That says nothing about the build."
+        ),
+        Some((tag, Some(reason))) => format!(
+            " There is a release attestation saying that the immutable release `{tag}` is this \
+             commit, but hasp could not verify it: {reason}. It says nothing about the build \
+             either way."
+        ),
+    };
     AuditFinding {
         check: Check::SlsaAttestation,
         target: Some(target.to_string()),
