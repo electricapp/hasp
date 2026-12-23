@@ -531,7 +531,7 @@ fn poll_listener_readable(listener: &TcpListener, timeout: Duration) -> Result<b
 
 pub(crate) fn run_server(timeout_secs: u64) -> Result<()> {
     let upstream_addrs = parse_upstream_addrs()?;
-    let token = SecureToken::from_env("GITHUB_TOKEN")?;
+    let token = SecureToken::from_stdin()?;
     let auth = SecureToken::from_env(PROXY_AUTH_ENV)?;
     let client = github::Client::new_with_call_budget(
         token,

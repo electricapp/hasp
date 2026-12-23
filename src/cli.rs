@@ -14,6 +14,8 @@ pub(crate) enum Mode {
     InternalVerify,
     InternalProxy,
     InternalForwardProxy,
+    /// Carries the descriptor to wait on before starting the command.
+    InternalStep(std::os::fd::RawFd),
     InternalBpfHelper,
 }
 
@@ -171,6 +173,16 @@ pub(crate) fn parse() -> Args {
     if let Some(ref first_arg) = first {
         match first_arg.as_str() {
             "exec" => return parse_exec(args, iter),
+            // Takes the same options and command as `exec`, after the descriptor.
+            "--internal-step" => {
+                let Some(go_fd) = iter.next().and_then(|fd| fd.parse().ok()) else {
+                    eprintln!("hasp: --internal-step is not meant to be run by hand");
+                    std::process::exit(2);
+                };
+                let mut args = parse_exec(args, iter);
+                args.mode = Mode::InternalStep(go_fd);
+                return args;
+            }
             "diff" => return parse_diff(args, iter),
             "tree" => return parse_tree(args, iter),
             "replay" => return parse_replay(args, iter),
@@ -889,13 +901,14 @@ EXIT CODES:
     unless --allow-unsandboxed is passed.
 
 EXAMPLES:
-    hasp exec --manifest .hasp/publish.yml -- npm publish
+    hasp exec --manifest .hasp/publish.yml -- ./scripts/publish.sh
 
 The child process runs with:
   - No direct network access (only proxy localhost ports)
   - No secrets in its environment (scrubbed before spawn)
   - Read-only filesystem (except --writable dirs)
-  - Secrets injected as HTTP headers by per-secret forward proxies",
+  - Secrets injected as HTTP headers by per-secret forward proxies.
+    Give a tool $HASP_PROXY_<SECRET> as its base URL to use one.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -1084,7 +1097,7 @@ EXAMPLES:
     $ hasp --strict                       # treat mutable refs as failures
     $ hasp diff main --format markdown    # PR-delta as a PR comment
     $ hasp tree --min-score 0.6           # fail on low-trust dependencies
-    $ hasp exec --manifest publish.yml -- npm publish
+    $ hasp exec --manifest publish.yml -- ./publish.sh
 
 LEARN MORE:
     Use `hasp <command> --help` for details on any subcommand.

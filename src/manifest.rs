@@ -11,6 +11,25 @@ pub(crate) enum InjectMode {
     None,
 }
 
+impl InjectMode {
+    pub(crate) fn parse(name: &str) -> Result<Self> {
+        match name {
+            "header" => Ok(Self::Header),
+            "basic" => Ok(Self::Basic),
+            "none" => Ok(Self::None),
+            other => bail!("unknown inject mode `{other}` (expected header, basic or none)"),
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Basic => "basic",
+            Self::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SecretGrant {
     pub(crate) env_var: String,
@@ -22,6 +41,7 @@ pub(crate) struct SecretGrant {
 #[derive(Debug, Clone)]
 pub(crate) struct StepManifest {
     pub(crate) secrets: Vec<SecretGrant>,
+    /// Every domain the step may reach: `network.allow` and all secret domains.
     pub(crate) network_allow: Vec<String>,
     pub(crate) writable_dirs: Vec<String>,
 }
@@ -77,10 +97,14 @@ impl StepManifest {
         })
     }
 
-    /// All domains that the child process is allowed to reach (union of
-    /// explicit network.allow and all secret grant domains).
-    pub(crate) fn all_allowed_domains(&self) -> &[String] {
-        &self.network_allow
+    /// Domains the step may reach without a credential being added: those in
+    /// `network.allow` that no secret covers.
+    pub(crate) fn domains_without_secret(&self) -> Vec<String> {
+        self.network_allow
+            .iter()
+            .filter(|domain| !self.secrets.iter().any(|s| s.domains.contains(domain)))
+            .cloned()
+            .collect()
     }
 }
 
@@ -115,12 +139,9 @@ fn parse_secrets(doc: &Yaml) -> Result<Vec<SecretGrant>> {
             .to_string();
         validate_env_var_name(&env_var)?;
 
-        let domains = parse_string_list(&value["domains"], "domains")?;
+        let domains = parse_domains(&value["domains"], "domains")?;
         if domains.is_empty() {
             bail!("secret `{env_var}` must declare at least one domain");
-        }
-        for domain in &domains {
-            validate_domain(domain)?;
         }
 
         // Distinguish an *absent* `inject:` key (default to Header) from one
@@ -133,12 +154,9 @@ fn parse_secrets(doc: &Yaml) -> Result<Vec<SecretGrant>> {
         #[allow(clippy::wildcard_enum_match_arm)]
         let inject = match &value["inject"] {
             Yaml::BadValue => InjectMode::Header, // key absent
-            Yaml::String(s) => match s.as_str() {
-                "header" => InjectMode::Header,
-                "basic" => InjectMode::Basic,
-                "none" => InjectMode::None,
-                other => bail!("unknown inject mode `{other}` for secret `{env_var}`"),
-            },
+            Yaml::String(s) => {
+                InjectMode::parse(s).context(format!("invalid secret `{env_var}`"))?
+            }
             _ => bail!("`inject` for secret `{env_var}` must be one of: header, basic, none"),
         };
 
@@ -176,9 +194,18 @@ fn parse_network_allow(doc: &Yaml) -> Result<Vec<String>> {
     if allow_node.is_badvalue() || allow_node.is_null() {
         return Ok(Vec::new());
     }
-    let domains = parse_string_list(allow_node, "network.allow")?;
-    for domain in &domains {
-        validate_domain(domain)?;
+    parse_domains(allow_node, "network.allow")
+}
+
+/// Domain names are case-insensitive, so they are stored in lower case, once.
+fn parse_domains(node: &Yaml, label: &str) -> Result<Vec<String>> {
+    let mut domains = Vec::new();
+    for domain in parse_string_list(node, label)? {
+        validate_domain(&domain)?;
+        let domain = domain.to_ascii_lowercase();
+        if !domains.contains(&domain) {
+            domains.push(domain);
+        }
     }
     Ok(domains)
 }
@@ -391,6 +418,33 @@ secrets:
     header_prefix: \"line1\\nline2\"
 ";
         StepManifest::parse_text(yaml).unwrap_err();
+    }
+
+    #[test]
+    fn domains_are_lowercased_and_deduplicated() {
+        let yaml = "\
+secrets:
+  TOKEN:
+    domains: [API.example.com, api.example.com]
+network:
+  allow: [api.EXAMPLE.com, cdn.example.com]
+";
+        let m = StepManifest::parse_text(yaml).unwrap();
+        assert_eq!(m.secrets[0].domains, vec!["api.example.com"]);
+        assert_eq!(m.network_allow, vec!["api.example.com", "cdn.example.com"]);
+    }
+
+    #[test]
+    fn domains_without_secret_excludes_granted_ones() {
+        let yaml = "\
+secrets:
+  TOKEN:
+    domains: [api.example.com]
+network:
+  allow: [api.example.com, cdn.example.com]
+";
+        let m = StepManifest::parse_text(yaml).unwrap();
+        assert_eq!(m.domains_without_secret(), vec!["cdn.example.com"]);
     }
 
     #[test]

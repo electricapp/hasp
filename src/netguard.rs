@@ -1,6 +1,5 @@
 use crate::error::{Context, Result};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 #[cfg(target_os = "linux")]
@@ -13,6 +12,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddrV4, SocketAddrV6};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::{ChildStdin, ChildStdout, Stdio};
 #[cfg(target_os = "linux")]
@@ -38,6 +39,9 @@ mod bpf {
     pub(super) const BPF_CGROUP_INET6_CONNECT: u32 = 11;
     pub(super) const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
     pub(super) const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
+    // Linux 6.7 and later.
+    pub(super) const BPF_CGROUP_UNIX_CONNECT: u32 = 49;
+    pub(super) const BPF_CGROUP_UNIX_SENDMSG: u32 = 50;
 
     pub(super) const BPF_ANY: u64 = 0;
 }
@@ -50,10 +54,6 @@ const BPF_READY_MAGIC: &str = "HASP_BPF_READY_V1";
 const BPF_HELPER_ALLOWLIST_ENV: &str = "HASP_BPF_ALLOWLIST";
 #[cfg(target_os = "linux")]
 const BPF_HELPER_MODE_ENV: &str = "HASP_BPF_MODE";
-#[cfg(target_os = "linux")]
-const BPF_HELPER_OWNER_UID_ENV: &str = "HASP_BPF_OWNER_UID";
-#[cfg(target_os = "linux")]
-const BPF_HELPER_OWNER_GID_ENV: &str = "HASP_BPF_OWNER_GID";
 
 #[derive(Clone, Copy)]
 pub(crate) enum SandboxMode {
@@ -99,6 +99,7 @@ impl SandboxMode {
 }
 
 pub(crate) struct SandboxHandle {
+    #[cfg(target_os = "linux")]
     path: PathBuf,
     /// `Some` when the cgroup was set up via the privileged sudo helper:
     /// the helper stays alive and performs PID migrations on the parent's
@@ -120,12 +121,8 @@ struct HelperChannel {
     stdout: BufReader<ChildStdout>,
 }
 
+#[cfg(target_os = "linux")]
 impl SandboxHandle {
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    #[cfg(target_os = "linux")]
     fn move_pid(&self, pid: u32) -> Result<()> {
         let Some(mutex) = self.helper.as_ref() else {
             return std::fs::write(self.path.join("cgroup.procs"), format!("{pid}\n"))
@@ -165,6 +162,27 @@ fn wait_readable(fd: libc::c_int, timeout_secs: i32) -> Result<bool> {
     }
 }
 
+/// Start `cmd` with no signal blocked. A child inherits the mask of the thread
+/// that spawns it, and `hasp exec` holds back the signals that ask it to stop.
+#[cfg(target_os = "linux")]
+fn unblock_signals(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: the closure runs between fork and exec and calls only
+    // async-signal-safe functions, on a sigset_t of its own.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut none);
+            match libc::pthread_sigmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut()) {
+                0 => Ok(()),
+                errno => Err(std::io::Error::from_raw_os_error(errno)),
+            }
+        });
+    }
+}
+
 #[cfg(target_os = "linux")]
 const HELPER_RESPONSE_TIMEOUT_SECS: i32 = 15;
 #[cfg(target_os = "linux")]
@@ -181,7 +199,10 @@ fn migrate_via_helper(helper: &mut HelperChannel, pid: u32) -> Result<()> {
     // prior over-read (the protocol is lock-step, so normally the buffer is
     // empty here).
     if helper.stdout.buffer().is_empty()
-        && !wait_readable(helper.stdout.get_ref().as_raw_fd(), HELPER_RESPONSE_TIMEOUT_SECS)?
+        && !wait_readable(
+            helper.stdout.get_ref().as_raw_fd(),
+            HELPER_RESPONSE_TIMEOUT_SECS,
+        )?
     {
         bail!("BPF helper did not respond to PID {pid} within {HELPER_RESPONSE_TIMEOUT_SECS}s");
     }
@@ -203,9 +224,9 @@ fn migrate_via_helper(helper: &mut HelperChannel, pid: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for SandboxHandle {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
         if let Some(mutex) = self.helper.take() {
             // `into_inner` consumes the Mutex without acquiring its lock —
             // safe here because `&mut self` gives us unique ownership.
@@ -214,22 +235,41 @@ impl Drop for SandboxHandle {
             let HelperChannel {
                 mut child, stdin, ..
             } = mutex.into_inner().unwrap_or_else(PoisonError::into_inner);
-            // Closing stdin signals EOF to the helper's read loop; reap
-            // the child so we don't leave a zombie.
+            // End of input tells the helper to empty and remove the cgroup,
+            // which only root can do. Waiting for it also reaps it.
             drop(stdin);
             let _ = child.wait();
+        } else {
+            remove_cgroup(&self.path);
         }
-        // Kill anything still living in the cgroup — daemons/grandchildren the
-        // step backgrounded (`nohup … &`) reparent to init and otherwise linger
-        // in an orphaned but still egress-filtered cgroup, and their presence
-        // makes remove_dir fail with EBUSY, leaking one cgroup dir per run.
-        // `cgroup.kill` needs kernel >= 5.14; best-effort (the sudo-helper's
-        // root-owned cgroup can't be written by the unprivileged parent).
-        #[cfg(target_os = "linux")]
-        {
-            let _ = std::fs::write(self.path.join("cgroup.kill"), "1\n");
+    }
+}
+
+/// How long to wait for killed processes to leave a cgroup.
+#[cfg(target_os = "linux")]
+const CGROUP_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Remove a cgroup, killing whatever a step left running in the background.
+///
+/// Killing is asynchronous and a cgroup can't be removed until its last process
+/// has exited, so this retries for a short while.
+#[cfg(target_os = "linux")]
+fn remove_cgroup(path: &Path) {
+    let deadline = std::time::Instant::now() + CGROUP_REMOVE_TIMEOUT;
+    while let Err(err) = std::fs::remove_dir(path) {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return;
         }
-        let _ = std::fs::remove_dir(&self.path);
+        if std::time::Instant::now() >= deadline {
+            eprintln!(
+                "hasp: warning: could not remove cgroup {}: {err}",
+                path.display()
+            );
+            return;
+        }
+        // Needs kernel 5.14. Older ones end in the warning above.
+        let _ = std::fs::write(path.join("cgroup.kill"), "1\n");
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 
@@ -305,88 +345,24 @@ pub(crate) fn maybe_prepare(
     }
 }
 
-/// How the parent gets the child into a stopped state so it can be moved
-/// into the cgroup before the child runs any user code.
-#[derive(Clone, Copy)]
-pub(crate) enum StopProtocol {
-    /// Child is hasp's own binary and will `raise(SIGSTOP)` at the top of
-    /// `main()` when it sees `HASP_AWAIT_SANDBOX=1` in its environment.
-    /// Lowest race window — bounded by ld.so + Rust runtime init only.
-    SelfStop,
-    /// Child is an arbitrary user binary (e.g., `hasp exec`'s step
-    /// command). Parent sends SIGSTOP after `spawn()` returns. Race
-    /// window is exec → next syscall in parent, but accepted because we
-    /// can't expect arbitrary binaries to cooperate.
-    ParentStop,
-}
-
+/// Start one of hasp's own subprocesses and put it in its egress cgroup.
+///
+/// The child exists for a moment before it is moved. That is safe because every
+/// internal mode waits for input from its parent before it does anything on the
+/// network — a proxy for its secret, the verifier for its work list, the step
+/// shim for its go-ahead — and callers send that input only after this returns.
+/// A new internal mode must keep to that.
+///
+/// On Linux the child is killed as soon as the calling *thread* ends, so that
+/// nothing holding a secret outlives hasp. Call this from the main thread.
 pub(crate) fn spawn_command(
-    mut cmd: Command,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))] mut cmd: Command,
     sandbox: Option<&SandboxHandle>,
-    protocol: StopProtocol,
 ) -> Result<Child> {
-    // The child must be stopped before it runs any user code, so the parent
-    // can migrate its PID into the BPF egress cgroup before any connect().
-    // `SelfStop` (used for hasp's own internal subprocesses) sets
-    // `HASP_AWAIT_SANDBOX=1` on the child env; the child raises(SIGSTOP)
-    // at the top of main() before rustls/mimalloc init, shrinking the
-    // exec→migration race to ld.so + Rust runtime startup. `ParentStop`
-    // (used for `hasp exec`'s arbitrary user binary) sends `kill(SIGSTOP)`
-    // from the parent after spawn returns — the larger race window is
-    // accepted because we can't expect an arbitrary binary to honor the
-    // env-var protocol.
-    //
-    // Why not `pre_exec(SIGSTOP)` or `pre_exec(PTRACE_TRACEME)`?
-    //   * `pre_exec(SIGSTOP)` deadlocks Rust's `Command::spawn`: spawn
-    //     blocks on a CLOEXEC pipe waiting for the child to exec, and
-    //     SIGSTOP before exec means the pipe never closes.
-    //   * `pre_exec(PTRACE_TRACEME)` would close the race window for
-    //     arbitrary binaries (execve itself delivers SIGTRAP under the
-    //     trace), but the seccomp filter applied in `sandbox::
-    //     phase_exec_child` denies `SYS_ptrace` and is inherited by the
-    //     child, so the child's TRACEME call would be killed. Lifting
-    //     that ban needs a larger refactor (moving seccomp install from
-    //     parent to child's pre_exec hook).
     #[cfg(target_os = "linux")]
-    if sandbox.is_some() && matches!(protocol, StopProtocol::SelfStop) {
-        cmd.env("HASP_AWAIT_SANDBOX", "1");
-    }
-
-    // Close the exec→migration egress window: have the child join the BPF
-    // egress cgroup ITSELF, in a pre_exec hook that runs before execve, so an
-    // arbitrary binary never executes a single instruction outside the egress
-    // filter. Only possible when the parent owns the cgroup (unprivileged-BPF
-    // path); the sudo-helper path uses a root-owned cgroup the same-uid child
-    // cannot write, so it falls back to the parent's SIGSTOP+migrate below
-    // (which leaves a small post-exec window — the child is deny-listed against
-    // secret exfil by PR_SET_DUMPABLE regardless).
-    #[cfg(target_os = "linux")]
-    if let Some(sandbox) = sandbox
-        && sandbox.helper.is_none()
     {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::process::CommandExt;
-        if let Ok(procs_path) =
-            std::ffi::CString::new(sandbox.path().join("cgroup.procs").as_os_str().as_bytes())
-        {
-            // SAFETY: the pre_exec closure runs post-fork/pre-exec and calls
-            // only async-signal-safe libc functions (open/write/close) on a
-            // preallocated CString and a constant buffer — no allocation, no
-            // locks, no Rust runtime interaction.
-            #[allow(unsafe_code)]
-            unsafe {
-                cmd.pre_exec(move || {
-                    join_cgroup_self(&procs_path);
-                    Ok(())
-                });
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = sandbox;
-        let _ = protocol;
+        die_with_parent(&mut cmd);
+        unblock_signals(&mut cmd);
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
@@ -394,175 +370,53 @@ pub(crate) fn spawn_command(
 
     #[cfg(target_os = "linux")]
     if let Some(sandbox) = sandbox
-        && let Err(err) = stop_and_migrate(&child, sandbox, protocol)
+        && let Err(err) = sandbox.move_pid(child.id())
     {
-        // The child may have been left in a stopped state by a partially
-        // successful `stop_and_migrate`. SIGKILL is delivered to stopped
-        // processes (the kernel forces them out of stopped state), but
-        // sending SIGCONT first makes the process state more predictable
-        // for any wait_with_output()-style observers higher up.
-        if let Ok(pid_t) = libc::pid_t::try_from(child.id()) {
-            // SAFETY: kill is a standard POSIX syscall, no pointer args.
-            #[allow(unsafe_code)]
-            unsafe {
-                libc::kill(pid_t, libc::SIGCONT);
-            }
-        }
         let _ = child.kill();
         let _ = child.wait();
         return Err(err);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = sandbox;
 
     Ok(child)
 }
 
-/// Best-effort join of the calling (post-fork, pre-exec) process to the cgroup
-/// whose `cgroup.procs` file is at `procs_path`. Writing the literal `"0"`
-/// moves `current` (cgroup core treats pid 0 as the writing process), so no
-/// async-unsafe integer formatting is needed. Any failure is ignored — the
-/// parent's SIGSTOP+migrate below remains as a backstop.
+/// Have the kernel kill `cmd`'s process when the thread that spawns it ends.
+/// The setting survives `exec`, so it also covers the step the shim turns into.
 #[cfg(target_os = "linux")]
-fn join_cgroup_self(procs_path: &std::ffi::CStr) {
-    // SAFETY: open/write/close are async-signal-safe. `procs_path` is a valid
-    // NUL-terminated pointer owned by the closure for its whole lifetime, and
-    // `buf` is a constant local — no allocation, no locks, no Rust runtime.
+fn die_with_parent(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent = std::process::id();
+    // SAFETY: the closure runs between fork and exec and makes only two plain
+    // syscalls; building the error from a number does not allocate.
     #[allow(unsafe_code)]
     unsafe {
-        let fd = libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-        if fd < 0 {
-            return;
-        }
-        let buf = b"0\n";
-        let _ = libc::write(fd, buf.as_ptr().cast::<libc::c_void>(), buf.len());
-        libc::close(fd);
-    }
-}
-
-#[cfg(target_os = "linux")]
-enum StopState {
-    /// Child is stopped and waitable — safe to migrate into the cgroup + resume.
-    Stopped,
-    /// Child already terminated before we could stop it. With the `pre_exec`
-    /// self-join it ran (and finished) *inside* the egress cgroup, so this is
-    /// not an escape; leave the zombie for the owning `Child::wait()` to reap.
-    Exited,
-}
-
-#[cfg(target_os = "linux")]
-fn stop_and_migrate(child: &Child, sandbox: &SandboxHandle, protocol: StopProtocol) -> Result<()> {
-    let pid = child.id();
-    if matches!(protocol, StopProtocol::ParentStop) {
-        // The child is an arbitrary binary that won't self-SIGSTOP. Send
-        // SIGSTOP from the parent immediately after spawn.
-        let pid_t = libc::pid_t::try_from(pid)
-            .map_err(|_| crate::error::Error::new(format!("PID {pid} exceeds pid_t range")))?;
-        // SAFETY: kill is a well-defined POSIX syscall taking pid + signal.
-        #[allow(unsafe_code)]
-        let ret = unsafe { libc::kill(pid_t, libc::SIGSTOP) };
-        if ret != 0 {
-            let err = std::io::Error::last_os_error();
-            // ESRCH = the child already exited; wait_for_stop resolves that to
-            // StopState::Exited below, so it isn't fatal here.
-            if err.raw_os_error() != Some(libc::ESRCH) {
-                bail!("Failed to SIGSTOP sandboxed child: {err}");
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
             }
-        }
+            // The parent may already have gone before the call above took effect.
+            if u32::try_from(libc::getppid()) != Ok(parent) {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
     }
-    // SelfStop case: child raised SIGSTOP at top of main; just wait for it.
-    match wait_for_stop(pid)? {
-        StopState::Stopped => {
-            sandbox.move_pid(pid)?;
-            resume_process(pid)?;
-        }
-        // Child finished before the stop landed. The pre_exec self-join means
-        // it never ran outside the cgroup; nothing to migrate or resume.
-        StopState::Exited => {}
+}
+
+/// Deny every way to reach an `AF_UNIX` socket by address: `connect()`, and
+/// `sendto()`/`sendmsg()` with a destination. This keeps the Docker socket,
+/// D-Bus and SSH agents out of reach. Socket pairs have no address and keep
+/// working.
+#[cfg(target_os = "linux")]
+fn attach_unix_deny_progs(cgroup_fd: libc::c_int) -> Result<()> {
+    for attach_type in [bpf::BPF_CGROUP_UNIX_CONNECT, bpf::BPF_CGROUP_UNIX_SENDMSG] {
+        let prog = FdGuard(load_deny_all_prog(attach_type)?);
+        attach_prog(cgroup_fd, prog.0, attach_type)?;
     }
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn wait_for_stop(pid: u32) -> Result<StopState> {
-    let pid_t = libc::pid_t::try_from(pid)
-        .map_err(|_| crate::error::Error::new(format!("PID {pid} exceeds pid_t range")))?;
-    let id = libc::id_t::try_from(pid_t).context("PID does not fit in id_t")?;
-    // waitid() can return EINTR if our process receives a signal while
-    // blocked. We don't install signal handlers in the launcher, but a
-    // future change might — restart the call rather than failing.
-    let code = loop {
-        // WNOWAIT peeks the child's state WITHOUT consuming it, so the owning
-        // `std::process::Child::wait()` can still reap it. Without WNOWAIT we
-        // would reap the exit status of a fast-exiting child here, after which
-        // Child::wait() fails with ECHILD and any kill()/wait() on the (now
-        // freed, possibly recycled) pid could hit an unrelated process.
-        //
-        // This must be waitid(): waitpid() rejects WNOWAIT with EINVAL.
-        // SAFETY: an all-zero siginfo_t is a valid value for this plain C
-        // struct, and waitid writes only to the stack-allocated `info`.
-        #[allow(unsafe_code)]
-        let (r, info) = unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let r = libc::waitid(
-                libc::P_PID,
-                id,
-                &raw mut info,
-                libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT,
-            );
-            (r, info)
-        };
-        if r < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            bail!("waitid() failed while preparing sandboxed child: {err}");
-        }
-        break info.si_code;
-    };
-    if code == libc::CLD_STOPPED {
-        Ok(StopState::Stopped)
-    } else {
-        // Terminated before we could stop it (fast-exiting/crashing ParentStop
-        // command, or a SelfStop child that died during runtime init). Not an
-        // escape — see StopState::Exited.
-        Ok(StopState::Exited)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn resume_process(pid: u32) -> Result<()> {
-    let pid_t = libc::pid_t::try_from(pid)
-        .map_err(|_| crate::error::Error::new(format!("PID {pid} exceeds pid_t range")))?;
-    // SAFETY: kill is a well-defined Linux syscall taking a pid and signal.
-    #[allow(unsafe_code)]
-    let ret = unsafe { libc::kill(pid_t, libc::SIGCONT) };
-    if ret != 0 {
-        bail!(
-            "Failed to resume sandboxed child: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    Ok(())
-}
-
-// BPF_CGROUP_UNIX_CONNECT was added in Linux 6.7. The libc crate may not
-// define it yet, so we use the raw constant from the kernel UAPI header
-// (`enum bpf_attach_type`; the neighbouring 46 is BPF_TCX_INGRESS).
-#[cfg(target_os = "linux")]
-const BPF_CGROUP_UNIX_CONNECT: u32 = 49;
-
-/// Attach a BPF program that unconditionally denies all `AF_UNIX` `connect()`
-/// calls on the given cgroup. Prevents access to Docker socket, D-Bus, etc.
-#[cfg(target_os = "linux")]
-fn attach_unix_deny_prog(cgroup_fd: libc::c_int) -> Result<()> {
-    let prog_fd = load_deny_all_prog(BPF_CGROUP_UNIX_CONNECT)?;
-    let result = attach_prog(cgroup_fd, prog_fd, BPF_CGROUP_UNIX_CONNECT);
-    // SAFETY: closing a BPF program fd we just created via bpf() syscall.
-    #[allow(unsafe_code)]
-    unsafe {
-        libc::close(prog_fd);
-    }
-    result
 }
 
 /// Load a minimal BPF program: `mov r0, 0; exit` — unconditional deny.
@@ -693,6 +547,20 @@ fn prepare_linux(mode: SandboxMode, allowlist: &[SocketAddr]) -> Result<SandboxH
     }
 }
 
+/// The addresses an `AF_INET6` socket may connect to: the IPv6 entries, plus
+/// every IPv4 entry in its `::ffff:a.b.c.d` form. Runtimes that use dual-stack
+/// sockets for everything, such as Java, reach IPv4 hosts through that form.
+#[cfg(target_os = "linux")]
+fn v6_targets(allowlist: &[SocketAddr]) -> Vec<SocketAddrV6> {
+    allowlist
+        .iter()
+        .map(|addr| match addr {
+            SocketAddr::V4(v4) => SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0),
+            SocketAddr::V6(v6) => *v6,
+        })
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 fn attach_bpf_to_cgroup(cgroup_path: &Path, allowlist: &[SocketAddr]) -> Result<()> {
     let cgroup_fd = FdGuard(open_dir_fd(cgroup_path)?);
@@ -704,13 +572,7 @@ fn attach_bpf_to_cgroup(cgroup_path: &Path, allowlist: &[SocketAddr]) -> Result<
             SocketAddr::V6(_) => None,
         })
         .collect();
-    let v6_targets: Vec<SocketAddrV6> = allowlist
-        .iter()
-        .filter_map(|addr| match addr {
-            SocketAddr::V4(_) => None,
-            SocketAddr::V6(v6) => Some(*v6),
-        })
-        .collect();
+    let v6_targets = v6_targets(allowlist);
 
     let v4_entries = u32::try_from(std::cmp::max(v4_targets.len(), 1))
         .context("too many v4 allowlist entries")?;
@@ -751,11 +613,13 @@ fn attach_bpf_to_cgroup(cgroup_path: &Path, allowlist: &[SocketAddr]) -> Result<
         IpVersion::V6,
     )?;
 
-    // Best-effort: deny AF_UNIX connections to prevent Docker socket, D-Bus,
-    // and SSH agent access. Requires kernel 6.7+ (BPF_CGROUP_UNIX_CONNECT).
-    // Silently skipped on older kernels — INET confinement still active.
-    if let Err(e) = attach_unix_deny_prog(cgroup_fd.0) {
-        eprintln!("hasp: note: AF_UNIX deny unavailable ({e}), INET-only confinement");
+    // Requires kernel 6.7. INET confinement holds without it, but say plainly
+    // what stays reachable.
+    if let Err(e) = attach_unix_deny_progs(cgroup_fd.0) {
+        eprintln!(
+            "hasp: warning: cannot block AF_UNIX sockets ({e}); \
+             local services such as the Docker socket stay reachable"
+        );
     }
 
     // Best-effort: cap child process count to prevent fork bombs.
@@ -1228,23 +1092,17 @@ fn load_sock_addr_prog(
 //   parent → helper (per migration):  "<pid>\n"
 //   helper → parent (per migration):  "OK\t<pid>\n"  on success
 //                                  or "ERR\t<reason>\n" on failure
-// EOF on stdin (parent dropped its end) means "shut down" — the helper exits
-// cleanly and leaves cgroup removal to the parent's SandboxHandle::Drop.
-//
+// EOF on stdin (parent dropped its end, or died) means "shut down": the helper
+// kills whatever is left in the cgroup and removes it. The parent can't, because
+// removing a cgroup needs write access to its root-owned parent directory.
 
 /// Entry point for `hasp --internal-bpf-helper`. Runs as root via sudo.
 #[cfg(target_os = "linux")]
 pub(crate) fn run_bpf_helper() -> Result<()> {
     let allowlist = parse_helper_allowlist()?;
     let mode = parse_helper_mode()?;
-    let user_id = parse_helper_u32(BPF_HELPER_OWNER_UID_ENV)?;
-    let group_id = parse_helper_u32(BPF_HELPER_OWNER_GID_ENV)?;
 
     let handle = prepare_linux(mode, &allowlist)?;
-    // Chown the cgroup directory so the unprivileged parent can rmdir it
-    // when its SandboxHandle drops. cgroup.procs stays root-owned because
-    // the helper performs all migrations.
-    chown_path(&handle.path, user_id, group_id)?;
     let cgroup_procs = handle.path.join("cgroup.procs");
 
     {
@@ -1276,9 +1134,7 @@ pub(crate) fn run_bpf_helper() -> Result<()> {
         out.flush().context("Failed to flush migration response")?;
     }
 
-    // Parent closed our stdin: clean shutdown. Cgroup teardown is the
-    // parent's responsibility (its SandboxHandle::Drop), so don't rmdir here.
-    let _keep = std::mem::ManuallyDrop::new(handle);
+    // Dropping `handle` empties and removes the cgroup.
     Ok(())
 }
 
@@ -1310,14 +1166,9 @@ fn parse_helper_ready_line(ready_line: &str) -> Result<PathBuf> {
 /// Spawn `sudo hasp --internal-bpf-helper` and parse the cgroup path it creates.
 #[cfg(target_os = "linux")]
 fn prepare_linux_via_sudo(mode: SandboxMode, allowlist: &[SocketAddr]) -> Result<SandboxHandle> {
-    let exe = std::env::current_exe().context("Cannot resolve executable for sudo BPF helper")?;
+    use std::os::unix::process::CommandExt;
 
-    // SAFETY: getuid is a trivial POSIX syscall with no pointer arguments.
-    #[allow(unsafe_code)]
-    let uid = unsafe { libc::getuid() };
-    // SAFETY: getgid is a trivial POSIX syscall with no pointer arguments.
-    #[allow(unsafe_code)]
-    let gid = unsafe { libc::getgid() };
+    let exe = std::env::current_exe().context("Cannot resolve executable for sudo BPF helper")?;
 
     let addrs_str = allowlist
         .iter()
@@ -1329,17 +1180,20 @@ fn prepare_linux_via_sudo(mode: SandboxMode, allowlist: &[SocketAddr]) -> Result
     // vars survive regardless of the system's sudoers env_reset policy.
     // Helper stays alive — we only spawn here, never `output()` (which would
     // wait for the child to exit).
-    let mut child = Command::new("sudo")
+    let mut cmd = Command::new("sudo");
+    unblock_signals(&mut cmd);
+    let mut child = cmd
         .args(["--non-interactive", "env"])
         .arg(format!("{BPF_HELPER_ALLOWLIST_ENV}={addrs_str}"))
         .arg(format!("{BPF_HELPER_MODE_ENV}={}", mode.label()))
-        .arg(format!("{BPF_HELPER_OWNER_UID_ENV}={uid}"))
-        .arg(format!("{BPF_HELPER_OWNER_GID_ENV}={gid}"))
         .arg(&exe)
         .arg("--internal-bpf-helper")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
+        // Out of reach of a terminal's Ctrl-C: the helper has to outlive the
+        // step to clean up after it.
+        .process_group(0)
         .spawn()
         .context("Failed to spawn sudo BPF helper")?;
 
@@ -1355,7 +1209,10 @@ fn prepare_linux_via_sudo(mode: SandboxMode, allowlist: &[SocketAddr]) -> Result
 
     // Bound the ready-line wait so a helper that authenticates via sudo but then
     // wedges (e.g. stuck in prepare_linux) can't hang the orchestrator forever.
-    if !wait_readable(stdout_reader.get_ref().as_raw_fd(), HELPER_READY_TIMEOUT_SECS)? {
+    if !wait_readable(
+        stdout_reader.get_ref().as_raw_fd(),
+        HELPER_READY_TIMEOUT_SECS,
+    )? {
         let _ = child.kill();
         let _ = child.wait();
         bail!("sudo BPF helper did not announce ready within {HELPER_READY_TIMEOUT_SECS}s");
@@ -1394,41 +1251,22 @@ fn prepare_linux_via_sudo(mode: SandboxMode, allowlist: &[SocketAddr]) -> Result
 }
 
 #[cfg(target_os = "linux")]
-fn chown_path(path: &Path, uid: u32, gid: u32) -> Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| crate::error::Error::new("Path contains null byte".to_string()))?;
-    // SAFETY: chown is a standard POSIX syscall. c_path is a valid
-    // null-terminated string for the duration of this call.
-    #[allow(unsafe_code)]
-    let ret = unsafe { libc::chown(c_path.as_ptr(), uid, gid) };
-    if ret != 0 {
-        bail!(
-            "Failed to chown {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        );
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 fn parse_helper_allowlist() -> Result<Vec<SocketAddr>> {
     let raw = std::env::var(BPF_HELPER_ALLOWLIST_ENV)
         .context(format!("{BPF_HELPER_ALLOWLIST_ENV} not set"))?;
-    let mut addrs = Vec::new();
-    for part in raw.split(',').filter(|p| !p.is_empty()) {
-        addrs.push(
+    parse_allowlist(&raw)
+}
+
+/// An empty list is valid and means that nothing may be reached.
+#[cfg(target_os = "linux")]
+fn parse_allowlist(raw: &str) -> Result<Vec<SocketAddr>> {
+    raw.split(',')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
             part.parse::<SocketAddr>()
-                .context(format!("Invalid address in BPF helper allowlist: `{part}`"))?,
-        );
-    }
-    if addrs.is_empty() {
-        bail!("BPF helper received empty allowlist");
-    }
-    Ok(addrs)
+                .context(format!("Invalid address in BPF helper allowlist: `{part}`"))
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -1444,14 +1282,6 @@ fn parse_helper_mode() -> Result<SandboxMode> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn parse_helper_u32(var: &str) -> Result<u32> {
-    std::env::var(var)
-        .context(format!("{var} not set"))?
-        .parse::<u32>()
-        .context(format!("{var} is not a valid u32"))
-}
-
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 #[allow(clippy::unwrap_used)]
@@ -1459,29 +1289,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wait_for_stop_reports_stopped_child_and_leaves_it_waitable() {
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let pid = libc::pid_t::try_from(child.id()).unwrap();
-        // SAFETY: signalling a child this test owns and has not reaped.
-        #[allow(unsafe_code)]
-        unsafe {
-            libc::kill(pid, libc::SIGSTOP);
-        }
-        assert!(
-            matches!(wait_for_stop(child.id()).unwrap(), StopState::Stopped),
-            "a SIGSTOPped child must be reported as stopped"
-        );
-        child.kill().unwrap();
-        child.wait().unwrap();
+    fn empty_allowlist_is_valid() {
+        assert_eq!(parse_allowlist("").unwrap(), Vec::<SocketAddr>::new());
     }
 
     #[test]
-    fn wait_for_stop_does_not_reap_a_child_that_already_exited() {
-        let mut child = Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap();
-        assert!(
-            matches!(wait_for_stop(child.id()).unwrap(), StopState::Exited),
-            "an exited child must be reported as exited"
+    fn allowlist_rejects_garbage() {
+        parse_allowlist("127.0.0.1:80,nonsense").unwrap_err();
+    }
+
+    #[test]
+    fn ipv4_targets_are_also_reachable_from_dual_stack_sockets() {
+        let allowlist = parse_allowlist("127.0.0.1:8080,[2001:db8::1]:443").unwrap();
+        assert_eq!(
+            v6_targets(&allowlist),
+            vec![
+                "[::ffff:127.0.0.1]:8080".parse().unwrap(),
+                "[2001:db8::1]:443".parse().unwrap(),
+            ]
         );
-        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn spawned_child_dies_with_the_thread_that_spawned_it() {
+        let pid = std::thread::spawn(|| {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30");
+            // Dropping a Child neither kills nor reaps it.
+            spawn_command(cmd, None).unwrap().id()
+        })
+        .join()
+        .unwrap();
+
+        let pid = libc::pid_t::try_from(pid).unwrap();
+        let mut status = 0;
+        // SAFETY: waits for a child of this process that nothing else reaps.
+        #[allow(unsafe_code)]
+        let reaped = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(reaped, pid);
+        assert!(
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
+            "expected SIGKILL, got status {status:#x}"
+        );
     }
 }

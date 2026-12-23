@@ -1,42 +1,100 @@
+//! `hasp exec`'s forward proxy: plain HTTP in on loopback, HTTPS out to a fixed
+//! set of domains, with one credential added on the way.
+//!
+//! Each domain gets its own port, so a client only needs a base URL
+//! (`http://127.0.0.1:<port>`) and the port alone says where a request goes.
+
 use crate::error::{Context, Result, bail};
 use crate::manifest::InjectMode;
-use crate::token::SecureToken;
+use crate::token::{self, SecureToken};
+use std::fmt::Display;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-pub(crate) const FORWARD_PROXY_READY_MAGIC: &str = "HASP_FORWARD_PROXY_READY_V1";
-pub(crate) const FORWARD_PROXY_DOMAINS_ENV: &str = "HASP_FWD_DOMAINS";
+const FORWARD_PROXY_READY_MAGIC: &str = "HASP_FORWARD_PROXY_READY_V2";
 pub(crate) const FORWARD_PROXY_INJECT_ENV: &str = "HASP_FWD_INJECT";
 pub(crate) const FORWARD_PROXY_PREFIX_ENV: &str = "HASP_FWD_PREFIX";
-pub(crate) const FORWARD_PROXY_AUTH_ENV: &str = "HASP_FWD_AUTH";
-pub(crate) const FORWARD_PROXY_UPSTREAM_ADDRS_ENV: &str = "HASP_FWD_UPSTREAM_ADDRS";
+pub(crate) const FORWARD_PROXY_UPSTREAMS_ENV: &str = "HASP_FWD_UPSTREAMS";
+pub(crate) const FORWARD_PROXY_PARENT_ENV: &str = "HASP_FWD_PARENT_PID";
 
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024; // 16 KiB
 const MAX_REQUEST_HEADERS: usize = 128;
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 const MAX_RESPONSE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
-/// Connection RATE limit (not a lifetime cap). A large dependency install
-/// legitimately opens tens of thousands of `Connection: close` sockets over a
-/// step's life, so a lifetime ceiling would kill the proxy mid-build. We bound
-/// the rate instead and reject only bursts beyond it, recovering each window.
-const CONN_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
-const MAX_CONNS_PER_WINDOW: u32 = 20_000;
-const MAX_AUTH_FAILURES: u32 = 5;
-/// How long to wait per `poll` tick before re-checking liveness deadlines.
-const ACCEPT_TICK: std::time::Duration = std::time::Duration::from_secs(1);
-/// Backstop idle timeout. Orphan cleanup is primarily driven by parent-process
-/// liveness (see `run_internal`): when the orchestrator exits, this process is
-/// reparented and `getppid()` changes, so we shut down promptly *without*
-/// false-positiving on a legitimate build step that simply makes no network
-/// call for a while. This idle timer only catches the pathological case where
-/// reparenting is not observable; it is deliberately long so a slow-but-alive
-/// step is never killed out from under itself.
-const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_hours(1);
 
-/// Run as `hasp --internal-forward-proxy`. Reads configuration from env vars,
-/// binds to an ephemeral localhost port, and announces readiness on stdout.
-#[allow(clippy::too_many_lines)]
+/// Requests served at once. Package managers open a few dozen connections at
+/// most; further ones wait in the queue and the listen backlog.
+const WORKERS: usize = 64;
+/// How long a client may take to send its request head. Clients open spare
+/// connections they may never use, and each one occupies a worker this long.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest pause while a request body or a response is on its way.
+const CLIENT_TIMEOUT: Duration = Duration::from_mins(1);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the accept loop sleeps before it checks again that hasp is alive.
+const LIVENESS_TICK: Duration = Duration::from_secs(1);
+
+/// Why a request got an error response instead of being forwarded.
+#[derive(Debug)]
+struct Refusal {
+    status: u16,
+    reason: String,
+}
+
+impl Refusal {
+    fn new(status: u16, reason: impl Into<String>) -> Self {
+        Self {
+            status,
+            reason: reason.into(),
+        }
+    }
+}
+
+type Handled<T> = std::result::Result<T, Refusal>;
+
+trait OrRefuse<T> {
+    fn or_refuse(self, status: u16, what: &str) -> Handled<T>;
+}
+
+impl<T, E: Display> OrRefuse<T> for std::result::Result<T, E> {
+    fn or_refuse(self, status: u16, what: &str) -> Handled<T> {
+        self.map_err(|e| Refusal::new(status, format!("{what}: {e}")))
+    }
+}
+
+/// One domain and the addresses resolved for it before the step started. DNS is
+/// never consulted again, so a later rebinding can't redirect the credential.
+struct Upstream {
+    domain: String,
+    server_name: rustls::pki_types::ServerName<'static>,
+    addrs: Vec<SocketAddr>,
+    /// Index of the address that answered last, so that one dead address costs
+    /// a single connect timeout rather than one per request.
+    preferred: AtomicUsize,
+}
+
+/// The secret, and how it goes into the `Authorization` header.
+struct Credential {
+    prefix: String,
+    base64: bool,
+    secret: SecureToken,
+}
+
+struct Proxy {
+    upstreams: Vec<Upstream>,
+    /// `None` leaves the client's own `Authorization` header alone.
+    credential: Option<Credential>,
+    tls: Arc<rustls::ClientConfig>,
+}
+
+/// Run as `hasp --internal-forward-proxy`. Reads its configuration from env
+/// vars and the secret from stdin, binds one loopback port per domain, and
+/// announces them on stdout.
 pub(crate) fn run_internal(args: &crate::cli::Args) -> Result<()> {
     crate::sandbox::phase1_deny_writes_and_syscalls(
         args.allow_unsandboxed,
@@ -45,236 +103,531 @@ pub(crate) fn run_internal(args: &crate::cli::Args) -> Result<()> {
     )?;
 
     // Make the proxy non-dumpable before the secret enters our address space,
-    // so a same-uid sibling (the sandboxed step) can't scrape it out of
+    // so another process of the same user can't scrape it out of
     // /proc/<proxy>/mem. See sandbox::harden_process_dumpable.
     crate::sandbox::harden_process_dumpable()?;
 
-    // Read secret from stdin pipe — NOT from environment variables.
-    // /proc/PID/environ on Linux exposes the initial exec-time environment
-    // forever, even after remove_var(). A same-UID child could read it.
-    // The stdin pipe is consumed and closed; no procfs trace remains.
-    let secret = SecureToken::from_stdin()?;
-    let auth = SecureToken::from_env(FORWARD_PROXY_AUTH_ENV)?;
+    let upstreams = parse_upstreams(&env(FORWARD_PROXY_UPSTREAMS_ENV)?)?;
+    let parent = env(FORWARD_PROXY_PARENT_ENV)?
+        .parse::<u32>()
+        .context(format!("{FORWARD_PROXY_PARENT_ENV} is not a process ID"))?;
 
-    let domains_raw = std::env::var(FORWARD_PROXY_DOMAINS_ENV)
-        .context(format!("{FORWARD_PROXY_DOMAINS_ENV} not set"))?;
-    let allowed_domains: Vec<String> = domains_raw
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
-    if allowed_domains.is_empty() {
-        bail!("Forward proxy has no allowed domains");
-    }
-
-    // Parse pre-resolved per-domain upstream addresses (avoids DNS
-    // re-resolution per request, and lets us dial the IP that belongs to the
-    // requested host rather than whichever domain sorted first).
-    let upstream_map = parse_upstream_map()?;
-
-    let inject_mode = match std::env::var(FORWARD_PROXY_INJECT_ENV)
-        .unwrap_or_else(|_| "header".to_string())
-        .as_str()
-    {
-        "header" => InjectMode::Header,
-        "basic" => InjectMode::Basic,
-        "none" => InjectMode::None,
-        other => bail!("Unknown inject mode: {other}"),
+    // The secret comes through stdin — NOT the environment, which stays
+    // readable in /proc/<pid>/environ for as long as the process lives. Its
+    // arrival also means that hasp has put this process in its egress cgroup.
+    let credential = match InjectMode::parse(&env(FORWARD_PROXY_INJECT_ENV)?)? {
+        InjectMode::Header => Some(Credential {
+            prefix: env(FORWARD_PROXY_PREFIX_ENV)?,
+            base64: false,
+            secret: SecureToken::from_stdin()?,
+        }),
+        InjectMode::Basic => Some(Credential {
+            prefix: "Basic ".to_string(),
+            base64: true,
+            secret: SecureToken::from_stdin()?,
+        }),
+        InjectMode::None => {
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink())
+                .context("Failed to wait for hasp on stdin")?;
+            None
+        }
     };
 
-    let header_prefix =
-        std::env::var(FORWARD_PROXY_PREFIX_ENV).unwrap_or_else(|_| "Bearer ".to_string());
+    let listeners = upstreams
+        .iter()
+        .map(|_| {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            // accept() must not block: poll() can report a connection that is
+            // gone again by the time it is accepted.
+            listener.set_nonblocking(true)?;
+            Ok(listener)
+        })
+        .collect::<std::io::Result<Vec<_>>>()
+        .context("Failed to bind forward proxy")?;
 
-    let tls_config = build_tls_config();
-
-    let listener =
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("Failed to bind forward proxy")?;
-    let listen_addr = listener
-        .local_addr()
-        .context("Failed to determine forward proxy listen address")?;
-
-    // Announce readiness
-    {
-        let stdout = std::io::stdout();
-        let mut lock = stdout.lock();
-        writeln!(lock, "{FORWARD_PROXY_READY_MAGIC}\t{listen_addr}")
-            .context("Failed to announce forward proxy readiness")?;
-        lock.flush()
-            .context("Failed to flush forward proxy ready line")?;
-    }
-
-    // Non-blocking listener so we can wait via poll(2) and re-check liveness
-    // between connections (TcpListener has no native accept timeout).
-    listener
-        .set_nonblocking(true)
-        .context("Failed to set listener non-blocking mode")?;
-
-    // Orphan detection: the orchestrator holds the secret's lifecycle and kills
-    // this proxy when the step finishes. If the orchestrator instead dies (e.g.
-    // OOM-killed), this process is reparented and getppid() changes — that, not
-    // an idle timer, is our primary "the parent is gone, stop holding the
-    // secret" signal, so a long-but-alive step is never killed mid-flight.
-    // SAFETY: getppid() takes no arguments and always succeeds.
-    #[allow(unsafe_code)]
-    let orig_ppid = unsafe { libc::getppid() };
-
-    let mut window_start = std::time::Instant::now();
-    let mut window_conns = 0_u32;
-    let mut auth_failures = 0_u32;
-    let mut last_activity = std::time::Instant::now();
-    loop {
-        // Wait for a pending connection. poll(2) wakes immediately when one
-        // arrives (no per-request latency) and lets us re-check liveness on a
-        // timeout tick without busy-waiting.
-        if !wait_for_connection(&listener, ACCEPT_TICK)? {
-            // SAFETY: getppid() takes no arguments and always succeeds.
-            #[allow(unsafe_code)]
-            let ppid = unsafe { libc::getppid() };
-            if ppid != orig_ppid {
-                eprintln!("hasp forward-proxy: orchestrator exited, shutting down");
-                return Ok(());
-            }
-            if last_activity.elapsed() > IDLE_TIMEOUT {
-                eprintln!("hasp forward-proxy: idle backstop reached, shutting down");
-                return Ok(());
-            }
-            continue;
-        }
-
-        let mut stream = match listener.accept() {
-            Ok((s, _)) => {
-                last_activity = std::time::Instant::now();
-                s
-            }
-            // A client that connected then reset surfaces as a spurious wakeup
-            // (WouldBlock) or a transient accept error (ECONNABORTED/EINTR).
-            // None of these are fatal — skip the connection and keep serving.
-            // The idle/parent-liveness checks above backstop a wedged listener.
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(e) => {
-                if !matches!(
-                    e.kind(),
-                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
-                ) {
-                    eprintln!("hasp forward-proxy: accept error (continuing): {e}");
-                }
-                continue;
-            }
-        };
-        // Switch accepted stream back to blocking, and set read/write timeouts
-        // BEFORE any response write — including the reject paths below — so a
-        // shutdown/reject write can never block on an unresponsive client.
-        stream
-            .set_nonblocking(false)
-            .context("Failed to set stream blocking mode")?;
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_mins(1)))
-            .context("Failed to set read timeout")?;
-        stream
-            .set_write_timeout(Some(std::time::Duration::from_mins(1)))
-            .context("Failed to set write timeout")?;
-
-        // Rate-limit connections per rolling window instead of a lifetime cap,
-        // so a big install is throttled at worst — never fatally shut down.
-        if window_start.elapsed() >= CONN_RATE_WINDOW {
-            window_start = std::time::Instant::now();
-            window_conns = 0;
-        }
-        window_conns += 1;
-        if window_conns > MAX_CONNS_PER_WINDOW {
-            let _ = write_http_error(&mut stream, 503, "Connection rate limit exceeded");
-            continue;
-        }
-        if auth_failures >= MAX_AUTH_FAILURES {
-            let _ = write_http_error(&mut stream, 403, "Too many auth failures");
-            bail!("Forward proxy shutting down after {MAX_AUTH_FAILURES} auth failures");
-        }
-
-        // Only accept loopback clients. A reset between accept and peer_addr
-        // surfaces as an error here — skip the connection rather than abort.
-        let Ok(peer) = stream.peer_addr() else {
-            continue;
-        };
-        if !peer.ip().is_loopback() {
-            let _ = write_http_error(&mut stream, 403, "Only loopback clients allowed");
-            continue;
-        }
-
-        match handle_request(
-            &mut stream,
-            &secret,
-            &auth,
-            &allowed_domains,
-            &upstream_map,
-            inject_mode,
-            &header_prefix,
-            &tls_config,
-        ) {
-            Ok(()) => {}
-            // Match only the proxy's *own* auth-failure marker, not arbitrary
-            // upstream errors that happen to mention authentication.
-            Err(ref err) if err.msg().contains("Forward proxy authentication failed") => {
-                auth_failures += 1;
-                // Truncate error to avoid leaking internals to client
-                let _ = write_http_error(&mut stream, 403, "Authentication failed");
-            }
-            Err(ref err) => {
-                eprintln!("hasp forward-proxy: request error: {err}");
-                // handle_request only returns Err *before* any response byte is
-                // written to the client, so a clean 502 cannot corrupt a
-                // partially-forwarded response.
-                let _ = write_http_error(&mut stream, 502, "Proxy error");
-            }
-        }
-    }
+    let pool = Pool::new(Proxy {
+        upstreams,
+        credential,
+        tls: build_tls_config(),
+    });
+    announce(&listeners)?;
+    accept_loop(&listeners, parent, pool)
 }
 
-/// Wait up to `timeout` for `listener` to have a pending connection. Returns
-/// `true` if a connection may be ready to accept, `false` on timeout. Uses
-/// poll(2) so there is neither the latency nor the CPU cost of sleep-polling.
-fn wait_for_connection(listener: &TcpListener, timeout: std::time::Duration) -> Result<bool> {
-    use std::os::unix::io::AsRawFd;
-    let mut pfd = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-    // SAFETY: poll() reads/writes exactly the one pollfd we own for this call.
-    #[allow(unsafe_code)]
-    let ret = unsafe { libc::poll(std::ptr::from_mut(&mut pfd), 1, timeout_ms) };
-    if ret < 0 {
-        let err = std::io::Error::last_os_error();
-        // EINTR: treat as a timeout; the caller re-checks deadlines and retries.
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            return Ok(false);
-        }
-        return Err(crate::error::Error::from(err))
-            .context("poll on forward proxy listener failed");
-    }
-    Ok(ret > 0)
+fn env(name: &str) -> Result<String> {
+    std::env::var(name).context(format!("{name} not set"))
 }
 
-/// Parse readiness line from a forward proxy subprocess.
-pub(crate) fn read_ready_line(reader: impl Read) -> Result<SocketAddr> {
-    let mut reader = BufReader::new(reader);
+fn announce(listeners: &[TcpListener]) -> Result<()> {
+    let addrs = listeners
+        .iter()
+        .map(|l| l.local_addr().map(|a| a.to_string()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .context("Failed to determine forward proxy listen address")?
+        .join(",");
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{FORWARD_PROXY_READY_MAGIC}\t{addrs}")
+        .and_then(|()| stdout.flush())
+        .context("Failed to announce forward proxy readiness")
+}
+
+/// Parse the readiness line from a forward proxy subprocess: one address per
+/// domain, in the order the domains were given.
+pub(crate) fn read_ready_line(reader: impl Read) -> Result<Vec<SocketAddr>> {
     let mut line = String::new();
-    reader
+    BufReader::new(reader)
         .read_line(&mut line)
         .context("Failed to read forward proxy ready line")?;
-    let line = line.trim_end_matches(['\r', '\n']);
-    let parts: Vec<&str> = line.splitn(2, '\t').collect();
-    if parts.len() != 2 || parts[0] != FORWARD_PROXY_READY_MAGIC {
+    let Some((FORWARD_PROXY_READY_MAGIC, addrs)) =
+        line.trim_end_matches(['\r', '\n']).split_once('\t')
+    else {
         bail!("Malformed forward proxy ready line");
+    };
+    addrs
+        .split(',')
+        .map(|addr| {
+            addr.parse::<SocketAddr>()
+                .context("Invalid forward proxy ready address")
+        })
+        .collect()
+}
+
+// ─── Connections ────────────────────────────────────────────────────────────
+
+/// An accepted connection and the index of the listener it came in on.
+type Job = (TcpStream, usize);
+
+/// Worker threads, started as connections need them.
+struct Pool {
+    proxy: Arc<Proxy>,
+    queue: SyncSender<Job>,
+    waiting: Arc<Mutex<Receiver<Job>>>,
+    /// Workers without a connection. Counted down when one is queued, not when
+    /// a worker picks it up, so that two connections never count on the same one.
+    idle: Arc<AtomicUsize>,
+    started: usize,
+}
+
+impl Pool {
+    fn new(proxy: Proxy) -> Self {
+        let (queue, waiting) = sync_channel(WORKERS);
+        Self {
+            proxy: Arc::new(proxy),
+            queue,
+            waiting: Arc::new(Mutex::new(waiting)),
+            idle: Arc::default(),
+            started: 0,
+        }
     }
-    parts[1]
-        .parse::<SocketAddr>()
-        .context("Invalid forward proxy ready address")
+
+    /// Queue a connection. Blocks while `WORKERS` are busy and as many
+    /// connections are waiting.
+    fn dispatch(&mut self, job: Job) -> Result<()> {
+        let claimed = self
+            .idle
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok();
+        if !claimed
+            && self.started < WORKERS
+            && let Err(err) = self.start_worker()
+            // Out of threads: the ones there are will get to it.
+            && self.started == 0
+        {
+            return Err(err);
+        }
+        self.queue
+            .send(job)
+            .context("All forward proxy workers are gone")
+    }
+
+    fn start_worker(&mut self) -> Result<()> {
+        let proxy = Arc::clone(&self.proxy);
+        let waiting = Arc::clone(&self.waiting);
+        let idle = Arc::clone(&self.idle);
+        std::thread::Builder::new()
+            .spawn(move || {
+                loop {
+                    let job = waiting
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv();
+                    let Ok((client, listener)) = job else {
+                        return;
+                    };
+                    proxy.serve(&client, listener);
+                    drop(client);
+                    idle.fetch_add(1, Ordering::AcqRel);
+                }
+            })
+            .context("Failed to start forward proxy worker")?;
+        self.started += 1;
+        Ok(())
+    }
+}
+
+/// Hand incoming connections to the workers until hasp goes away. The kernel
+/// kills this process when that happens on Linux; checking the parent on every
+/// round covers other systems.
+fn accept_loop(listeners: &[TcpListener], parent: u32, mut pool: Pool) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let mut fds: Vec<libc::pollfd> = listeners
+        .iter()
+        .map(|l| libc::pollfd {
+            fd: l.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let count = libc::nfds_t::try_from(fds.len()).context("too many listeners")?;
+    let tick = i32::try_from(LIVENESS_TICK.as_millis()).expect("a second fits in an i32");
+
+    loop {
+        if std::os::unix::process::parent_id() != parent {
+            eprintln!("hasp forward-proxy: hasp exited, shutting down");
+            return Ok(());
+        }
+        // SAFETY: poll() reads and writes exactly the `count` entries of `fds`.
+        #[allow(unsafe_code)]
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), count, tick) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("poll on forward proxy listeners failed");
+        }
+        for (index, (fd, listener)) in fds.iter().zip(listeners).enumerate() {
+            if fd.revents == 0 {
+                continue;
+            }
+            match listener.accept() {
+                Ok((client, _)) => pool.dispatch((client, index))?,
+                // The client gave up before it was accepted.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => {
+                    // Out of file descriptors, most likely. The connection stays
+                    // pending, so without a pause this would spin.
+                    eprintln!("hasp forward-proxy: accept error (continuing): {e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+}
+
+/// Who opened a connection.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Peer {
+    OwnUser,
+    OtherUser,
+    /// Nobody: the client has closed its end already.
+    Gone,
+}
+
+/// Find out whether `client` was opened by the user hasp runs as.
+///
+/// Any user on the machine can connect to a loopback port, and a request through
+/// this proxy carries the secret. Processes of the same user are let in even
+/// from outside the sandbox: they can already read the secret where hasp got it
+/// from, the environment of the shell that started it. A token would not have
+/// that gap, but it would have to travel in the URL, where too many clients
+/// drop it, send it on as credentials, or need the path for themselves.
+#[cfg(target_os = "linux")]
+fn identify(client: &TcpStream) -> std::io::Result<Peer> {
+    let (SocketAddr::V4(peer), SocketAddr::V4(local)) = (client.peer_addr()?, client.local_addr()?)
+    else {
+        return Err(std::io::Error::other("not an IPv4 connection"));
+    };
+    // SAFETY: geteuid() takes no arguments and always succeeds.
+    #[allow(unsafe_code)]
+    let own = unsafe { libc::geteuid() };
+    // The kernel produces the table in chunks and can skip an entry when others
+    // vanish in between, so not finding the client is worth another look.
+    for _ in 0..3 {
+        if let Some(uid) = socket_owner(peer, local)? {
+            return Ok(if uid == own {
+                Peer::OwnUser
+            } else {
+                Peer::OtherUser
+            });
+        }
+    }
+    Ok(Peer::Gone)
+}
+
+/// Off Linux, `hasp exec` is a development aid without a sandbox.
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
+const fn identify(_client: &TcpStream) -> std::io::Result<Peer> {
+    Ok(Peer::OwnUser)
+}
+
+/// The user that owns the TCP socket connected from `local` to `remote`, or
+/// `None` if there is no such socket or no process has it open any more.
+#[cfg(target_os = "linux")]
+fn socket_owner(
+    local: std::net::SocketAddrV4,
+    remote: std::net::SocketAddrV4,
+) -> std::io::Result<Option<u32>> {
+    // A dual-stack client is listed in tcp6, as ::ffff:a.b.c.d.
+    for (table, prefix) in [
+        ("/proc/net/tcp", ""),
+        ("/proc/net/tcp6", "0000000000000000FFFF0000"),
+    ] {
+        let hex = |addr: std::net::SocketAddrV4| {
+            let ip = u32::from_ne_bytes(addr.ip().octets());
+            format!("{prefix}{ip:08X}:{:04X}", addr.port())
+        };
+        let (local, remote) = (hex(local), hex(remote));
+        let file = match std::fs::File::open(table) {
+            Ok(file) => file,
+            // No IPv6 on this machine.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut line = String::new();
+        while reader.read_line(&mut line)? > 0 {
+            // sl local remote st queues timer retransmits uid timeout inode …
+            let mut fields = line.split_ascii_whitespace().skip(1);
+            if fields.next() == Some(&local) && fields.next() == Some(&remote) {
+                let (uid, inode) = (fields.nth(4), fields.nth(1));
+                // A closed socket is listed with inode 0, and with root as owner.
+                return Ok(uid
+                    .filter(|_| inode != Some("0"))
+                    .and_then(|uid| uid.parse().ok()));
+            }
+            line.clear();
+        }
+    }
+    Ok(None)
+}
+
+// ─── Requests ───────────────────────────────────────────────────────────────
+
+impl Proxy {
+    fn serve(&self, client: &TcpStream, listener: usize) {
+        let refusal = match self.forward(client, listener) {
+            Ok(()) => return,
+            Err(refusal) => refusal,
+        };
+        eprintln!(
+            "hasp forward-proxy: {}: {}",
+            self.upstreams[listener].domain, refusal.reason
+        );
+        send_refusal(client, &refusal);
+    }
+
+    /// Serve one request. An error is only returned while the client has not
+    /// received any part of the final response, so it can always be the answer.
+    fn forward(&self, mut client: &TcpStream, listener: usize) -> Handled<()> {
+        let prepare = |timeout| {
+            client.set_nonblocking(false)?;
+            client.set_nodelay(true)?;
+            client.set_read_timeout(Some(timeout))?;
+            client.set_write_timeout(Some(CLIENT_TIMEOUT))
+        };
+        prepare(HEAD_TIMEOUT).or_refuse(500, "cannot configure client connection")?;
+
+        match identify(client).or_refuse(500, "cannot tell which user is connecting")? {
+            Peer::OwnUser => {}
+            Peer::OtherUser => {
+                return Err(Refusal::new(
+                    403,
+                    "this proxy only serves the user that runs hasp",
+                ));
+            }
+            Peer::Gone => return Ok(()),
+        }
+
+        let mut from_client = BufReader::new(client);
+        let Some(request) = read_request(&mut from_client)? else {
+            return Ok(());
+        };
+        let upstream = self.route(listener, &request.host)?;
+        let body_length = request.content_length.unwrap_or(0);
+        if body_length > MAX_REQUEST_BODY_BYTES {
+            return Err(Refusal::new(
+                413,
+                format!("request body of {body_length} bytes exceeds {MAX_REQUEST_BODY_BYTES}"),
+            ));
+        }
+
+        let mut tcp = upstream.connect()?;
+        let mut tls =
+            rustls::ClientConnection::new(Arc::clone(&self.tls), upstream.server_name.clone())
+                .or_refuse(502, "TLS setup failed")?;
+        let mut to_upstream = rustls::Stream::new(&mut tls, &mut tcp);
+
+        let mut head = self.request_head(&request, &upstream.domain);
+        let sent = to_upstream
+            .write_all(&head)
+            .and_then(|()| to_upstream.flush());
+        token::scrub_bytes(&mut head);
+        sent.or_refuse(502, "failed to send request to upstream")?;
+
+        prepare(CLIENT_TIMEOUT).or_refuse(500, "cannot configure client connection")?;
+        if body_length > 0 {
+            // Clients that ask first wait for this answer before sending. The
+            // upstream is not asked: everything it could object to is in the
+            // head, and its answer is relayed below either way.
+            if request.expects_continue {
+                client
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .or_refuse(400, "client went away")?;
+            }
+            stream_exact(&mut from_client, &mut to_upstream, body_length)
+                .and_then(|()| to_upstream.flush())
+                .or_refuse(502, "failed to stream request body")?;
+        }
+
+        relay_response(&mut to_upstream, client)
+    }
+
+    /// Pick the upstream for a request that arrived on `listener`.
+    ///
+    /// A client configured with nothing but the proxy's URL names the proxy as
+    /// `Host`; the port it used says which domain it wants. A client may also
+    /// name any domain of this proxy itself.
+    fn route(&self, listener: usize, host: &str) -> Handled<&Upstream> {
+        let name = match host.split_once(':') {
+            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+            Some(_) => return Err(Refusal::new(400, format!("invalid Host header {host:?}"))),
+            None => host,
+        };
+        if name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost") {
+            return Ok(&self.upstreams[listener]);
+        }
+        self.upstreams
+            .iter()
+            .find(|u| u.domain.eq_ignore_ascii_case(name))
+            .ok_or_else(|| Refusal::new(403, format!("{name:?} is not an allowed domain")))
+    }
+
+    /// The complete request head, as one buffer: every separate write would
+    /// become its own TLS record and, on a slow link, its own round trip.
+    fn request_head(&self, request: &Request, domain: &str) -> Vec<u8> {
+        let mut head = Vec::with_capacity(MAX_REQUEST_HEADER_BYTES);
+        let mut line = |parts: &[&str]| {
+            for part in parts {
+                head.extend_from_slice(part.as_bytes());
+            }
+            head.extend_from_slice(b"\r\n");
+        };
+
+        line(&[&request.method, " ", &request.path, " HTTP/1.1"]);
+        line(&["Host: ", domain]);
+        for (name, value) in &request.headers {
+            if self.forwards_header(name, request) {
+                line(&[name, ": ", value]);
+            }
+        }
+        // Kept even when it is 0: some servers insist on it for a POST or PUT.
+        if let Some(length) = request.content_length {
+            line(&["Content-Length: ", &length.to_string()]);
+        }
+        line(&["Connection: close"]);
+        if let Some(credential) = &self.credential {
+            credential.append_to(&mut head);
+        }
+        head.extend_from_slice(b"\r\n");
+        head
+    }
+
+    fn forwards_header(&self, name: &str, request: &Request) -> bool {
+        // Written by request_head(), or answered here.
+        const REPLACED: &[&str] = &["host", "content-length", "expect"];
+        // About the connection to the client, not the one to the upstream.
+        const HOP_BY_HOP: &[&str] = &[
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "proxy-connection",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+        ];
+        let is = |other: &str| name.eq_ignore_ascii_case(other);
+        !(REPLACED.iter().chain(HOP_BY_HOP).any(|h| is(h))
+            || request.connection_headers.iter().any(|h| is(h))
+            || (self.credential.is_some() && is("authorization")))
+    }
+}
+
+impl Credential {
+    /// Append the `Authorization` line. The caller scrubs `head` once it is sent.
+    fn append_to(&self, head: &mut Vec<u8>) {
+        self.secret.with_unmasked(|plain| {
+            // Growing the buffer later would move it and leave a copy of the
+            // secret behind. Base64 needs less than twice the length.
+            head.reserve(self.prefix.len() + 2 * plain.len() + 64);
+            head.extend_from_slice(b"Authorization: ");
+            head.extend_from_slice(self.prefix.as_bytes());
+            if self.base64 {
+                let mut encoded = base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    plain.as_bytes(),
+                );
+                head.extend_from_slice(encoded.as_bytes());
+                token::scrub_string(&mut encoded);
+            } else {
+                head.extend_from_slice(plain.as_bytes());
+            }
+            head.extend_from_slice(b"\r\n");
+        });
+    }
+}
+
+impl Upstream {
+    fn new(domain: &str, addrs: Vec<SocketAddr>) -> Result<Self> {
+        Ok(Self {
+            domain: domain.to_string(),
+            server_name: rustls::pki_types::ServerName::try_from(domain.to_string())
+                .context(format!("Invalid server name `{domain}`"))?,
+            addrs,
+            preferred: AtomicUsize::new(0),
+        })
+    }
+
+    /// Connect to the first address that answers. All of them are in the BPF
+    /// allowlist.
+    fn connect(&self) -> Handled<TcpStream> {
+        let first = self.preferred.load(Ordering::Relaxed);
+        let mut last_err = None;
+        for offset in 0..self.addrs.len() {
+            let index = (first + offset) % self.addrs.len();
+            match TcpStream::connect_timeout(&self.addrs[index], CONNECT_TIMEOUT) {
+                Ok(tcp) => {
+                    self.preferred.store(index, Ordering::Relaxed);
+                    tcp.set_nodelay(true)
+                        .and_then(|()| tcp.set_read_timeout(Some(UPSTREAM_TIMEOUT)))
+                        .and_then(|()| tcp.set_write_timeout(Some(UPSTREAM_TIMEOUT)))
+                        .or_refuse(502, "cannot configure upstream connection")?;
+                    return Ok(tcp);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let err = last_err.map_or_else(|| "no addresses".to_string(), |e| e.to_string());
+        Err(Refusal::new(
+            502,
+            format!("cannot connect to any address of {}: {err}", self.domain),
+        ))
+    }
 }
 
 /// Copy exactly `remaining` bytes from `reader` to `writer` through a
-/// fixed-size buffer, so a large request body is never buffered whole (nor
-/// zero-allocated up front).
+/// fixed-size buffer, so a large request body is never buffered whole.
 fn stream_exact<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -290,437 +643,281 @@ fn stream_exact<R: Read, W: Write>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn handle_request(
-    client: &mut TcpStream,
-    secret: &SecureToken,
-    auth: &SecureToken,
-    allowed_domains: &[String],
-    upstream_map: &[(String, Vec<SocketAddr>)],
-    inject_mode: InjectMode,
-    header_prefix: &str,
-    tls_config: &Arc<rustls::ClientConfig>,
-) -> Result<()> {
-    // Parse HTTP request line + headers
-    let mut reader = BufReader::new(
-        client
-            .try_clone()
-            .context("Failed to clone client stream")?,
-    );
-    let req = parse_http_request(&mut reader)?;
-
-    // Auth validation: the child process does not carry auth tokens (they are
-    // not exposed in its environment). Access control relies on:
-    //   1. BPF cgroup: only the sandboxed child can connect (Linux)
-    //   2. Loopback-only: proxy rejects non-127.0.0.1 clients
-    //   3. Ephemeral port: proxy binds to a random port
-    // If an X-Hasp-Auth header IS present (e.g. from a testing tool), we
-    // validate it as defense-in-depth. If absent, we allow the request —
-    // the kernel sandbox is the real gate.
-    let client_auth = req.headers.iter().find_map(|(k, v): &(String, String)| {
-        if k.eq_ignore_ascii_case("x-hasp-auth") {
-            Some(v.as_str())
-        } else {
-            None
-        }
-    });
-    if let Some(provided_auth) = client_auth {
-        let auth_ok = auth.with_unmasked(|auth_plain| {
-            constant_time_eq(provided_auth.as_bytes(), auth_plain.as_bytes())
-        });
-        if !auth_ok {
-            bail!("Forward proxy authentication failed");
-        }
-    }
-
-    // Validate Host against domain allowlist (case-insensitive — DNS is case-insensitive)
-    let host_domain = req.host.split(':').next().unwrap_or(&req.host);
-    if !allowed_domains
-        .iter()
-        .any(|d| d.eq_ignore_ascii_case(host_domain))
-    {
-        bail!("Blocked request to disallowed domain: {host_domain}");
-    }
-
-    // The request body is streamed straight to the upstream after the headers
-    // (see below) rather than buffered here — a client could otherwise force a
-    // 64 MiB zero-filled allocation per request by declaring a large body.
-    // Validate the declared length up front.
-    if req.content_length > MAX_REQUEST_BODY_BYTES {
-        bail!("Request body too large: {} bytes", req.content_length);
-    }
-
-    // Use the pre-resolved upstream addresses for the *requested* host — never
-    // re-resolve DNS. Eliminates DNS rebinding between pre-resolution and
-    // request time, and ensures a multi-domain grant dials the IP that belongs
-    // to this request's host rather than whichever domain sorted first. The
-    // BPF cgroup on this proxy already only allows these IPs.
-    let upstream_addrs = upstream_map
-        .iter()
-        .find(|(domain, _)| domain.eq_ignore_ascii_case(host_domain))
-        .map(|(_, addrs)| addrs.as_slice())
-        .filter(|addrs| !addrs.is_empty())
-        .context("No pre-resolved upstream addresses for the requested host")?;
-
-    let server_name = rustls::pki_types::ServerName::try_from(host_domain.to_string())
-        .map_err(|e| format!("Invalid server name: {e}"))?;
-    let mut tls_conn = rustls::ClientConnection::new(Arc::clone(tls_config), server_name)
-        .map_err(|e| format!("TLS connection setup failed: {e}"))?;
-
-    // Try each pre-resolved address in turn so a single dead anycast/rotation
-    // member doesn't fail an otherwise-serviceable request. All candidates are
-    // already in the BPF allowlist.
-    let mut tcp = None;
-    let mut last_err: Option<std::io::Error> = None;
-    for addr in upstream_addrs {
-        match TcpStream::connect(addr) {
-            Ok(s) => {
-                tcp = Some(s);
-                break;
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    let Some(mut tcp) = tcp else {
-        let err = last_err.map_or_else(|| "no upstream addresses".to_string(), |e| e.to_string());
-        bail!("Failed to connect to any upstream for {host_domain}: {err}");
-    };
-    tcp.set_read_timeout(Some(std::time::Duration::from_secs(30)))
-        .context("Failed to set upstream read timeout")?;
-    tcp.set_write_timeout(Some(std::time::Duration::from_secs(30)))
-        .context("Failed to set upstream write timeout")?;
-
-    let mut tls_stream = rustls::Stream::new(&mut tls_conn, &mut tcp);
-
-    // Write request line
-    write!(tls_stream, "{} {} HTTP/1.1\r\n", req.method, req.path)
-        .context("Failed to write upstream request line")?;
-    write!(tls_stream, "Host: {}\r\n", req.host).context("Failed to write upstream Host header")?;
-
-    // Inject credential
-    match inject_mode {
-        InjectMode::Header => {
-            secret.with_unmasked(|plain| -> Result<()> {
-                write!(tls_stream, "Authorization: {header_prefix}{plain}\r\n")
-                    .context("Failed to write Authorization header")
-            })?;
-        }
-        InjectMode::Basic => {
-            secret.with_unmasked(|plain| -> Result<()> {
-                let mut encoded = base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    plain.as_bytes(),
-                );
-                let result = write!(tls_stream, "Authorization: Basic {encoded}\r\n")
-                    .context("Failed to write Basic auth header");
-                // Scrub the base64-encoded secret from the heap before drop.
-                // Without this, the encoded credential persists in freed memory
-                // until mimalloc reuses the page.
-                crate::token::scrub_string(&mut encoded);
-                result
-            })?;
-        }
-        InjectMode::None => {}
-    }
-
-    // Forward remaining headers (skip rewritten/injected ones)
-    for (name, value) in &req.headers {
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host"
-                | "authorization"
-                | "x-hasp-auth"
-                | "content-length"
-                | "connection"
-                | "transfer-encoding"
-        ) {
-            continue;
-        }
-        // Reject headers containing CR/LF to prevent header injection
-        if name.bytes().any(|b| b == b'\r' || b == b'\n')
-            || value.bytes().any(|b| b == b'\r' || b == b'\n')
-        {
-            continue;
-        }
-        write!(tls_stream, "{name}: {value}\r\n").context("Failed to write upstream header")?;
-    }
-
-    // Emit Content-Length whenever there is a body, or when the client sent one
-    // explicitly (including `Content-Length: 0` on a body-less POST/PUT, which
-    // some upstreams require — dropping it yields a spurious 411 Length Required).
-    if req.content_length > 0 || req.has_content_length {
-        write!(tls_stream, "Content-Length: {}\r\n", req.content_length)
-            .context("Failed to write Content-Length")?;
-    }
-    write!(tls_stream, "Connection: close\r\n").context("Failed to write Connection header")?;
-    write!(tls_stream, "\r\n").context("Failed to end upstream headers")?;
-
-    // Stream the body from the client to the upstream in fixed-size chunks
-    // rather than buffering it all in memory first.
-    if req.content_length > 0 {
-        stream_exact(&mut reader, &mut tls_stream, req.content_length)
-            .context("Failed to stream upstream body")?;
-    }
-    tls_stream.flush().context("Failed to flush upstream")?;
-
-    // Stream response back to client through a fixed-size copy buffer.
-    // Cap total bytes to prevent OOM from a malicious/broken upstream.
-    //
-    // Once the first response byte has been forwarded we are committed to this
-    // byte stream: splicing an HTTP error onto it (or appending a second
-    // response) would corrupt it. So after `response_started`, any further
-    // problem is logged and we simply stop — the client sees a (possibly
-    // truncated) but uncorrupted response, never a 502 glued onto the body.
-    let mut total_forwarded = 0_u64;
-    let mut response_started = false;
-    let mut copy_buf = [0_u8; 16 * 1024]; // 16 KiB streaming buffer
+/// Copy the upstream's response to the client as it arrives.
+///
+/// Once the first byte is through, nothing but the response may follow it. A
+/// later problem is logged and ends the response early; it must not add an
+/// error page to a half-sent body.
+fn relay_response(upstream: &mut impl Read, mut client: &TcpStream) -> Handled<()> {
+    let mut forwarded = 0_u64;
+    let mut buf = [0_u8; 16 * 1024];
     loop {
-        let n = match tls_stream.read(&mut copy_buf) {
+        let n = match upstream.read(&mut buf) {
             Ok(n) => n,
-            // rustls returns UnexpectedEof when the server closes the TCP
-            // connection without a TLS close_notify (common for load balancers
-            // and many origins). The response is complete; treat it as EOF
-            // rather than an error so we don't append a bogus 502.
-            Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            // The server closed the connection without a TLS close_notify, as
+            // many load balancers do. That ends the response.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+            Err(e) if forwarded > 0 => {
+                eprintln!("hasp forward-proxy: upstream failed after {forwarded} bytes: {e}");
+                return Ok(());
+            }
             Err(e) => {
-                if response_started {
-                    eprintln!(
-                        "hasp forward-proxy: upstream read error after {total_forwarded} bytes: {e}"
-                    );
-                    break;
-                }
-                return Err(crate::error::Error::from(e))
-                    .context("Failed to read upstream response");
+                return Err(Refusal::new(502, format!("no response from upstream: {e}")));
             }
         };
         if n == 0 {
-            break;
-        }
-        total_forwarded += n as u64;
-        if total_forwarded > MAX_RESPONSE_BYTES {
-            // Already streaming — can't cleanly signal an error, so truncate.
-            eprintln!(
-                "hasp forward-proxy: upstream response exceeded {MAX_RESPONSE_BYTES} bytes, truncating"
-            );
-            break;
-        }
-        if client.write_all(&copy_buf[..n]).is_err() {
-            // Client hung up mid-response; nothing left to salvage.
+            if forwarded == 0 {
+                return Err(Refusal::new(502, "upstream closed without a response"));
+            }
             return Ok(());
         }
-        response_started = true;
+        forwarded += n as u64;
+        if forwarded > MAX_RESPONSE_BYTES {
+            eprintln!("hasp forward-proxy: response exceeds {MAX_RESPONSE_BYTES} bytes, cut off");
+            return Ok(());
+        }
+        if client.write_all(&buf[..n]).is_err() {
+            // The client hung up; nothing left to do.
+            return Ok(());
+        }
     }
-    client.flush().ok();
-
-    Ok(())
 }
 
+fn send_refusal(mut client: &TcpStream, refusal: &Refusal) {
+    let title = match refusal.status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
+        _ => "Internal Server Error",
+    };
+    let Refusal { status, reason } = refusal;
+    let body = format!("hasp: {reason}\n");
+    let response = format!(
+        "HTTP/1.1 {status} {title}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if client.write_all(response.as_bytes()).is_err() {
+        return;
+    }
+    // Closing with unread input would reset the connection, and the client
+    // could lose the response. Let it finish sending first, within limits.
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    let _ = client.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = std::io::copy(
+        &mut client.take(4 * MAX_REQUEST_BODY_BYTES as u64),
+        &mut std::io::sink(),
+    );
+}
+
+// ─── Request parsing ────────────────────────────────────────────────────────
+
 #[derive(Debug)]
-struct HttpRequest {
+struct Request {
     method: String,
     path: String,
     host: String,
     headers: Vec<(String, String)>,
-    content_length: usize,
-    has_content_length: bool,
+    /// Headers the client's `Connection` header declares to be hop-by-hop.
+    connection_headers: Vec<String>,
+    content_length: Option<usize>,
+    expects_continue: bool,
 }
 
-/// Parse HTTP/1.1 request line + headers.
-fn parse_http_request(reader: &mut BufReader<TcpStream>) -> Result<HttpRequest> {
-    let mut total_read = 0_usize;
-    let (method, path) = parse_request_line(reader, &mut total_read)?;
-    let parsed = parse_headers(reader, &mut total_read)?;
-
-    if parsed.host.is_empty() {
-        bail!("HTTP request missing Host header");
+/// Read a request line and headers. `None` means that the client closed the
+/// connection, or let the head timeout pass, without sending anything.
+fn read_request(reader: &mut impl BufRead) -> Handled<Option<Request>> {
+    match reader.fill_buf() {
+        Ok([]) => return Ok(None),
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(Refusal::new(400, format!("cannot read request: {e}"))),
     }
-    // Reject control characters in Host — prevents header injection
-    // when the Host value is written to the upstream request.
-    if parsed.host.bytes().any(|b| b.is_ascii_control()) {
-        bail!("Host header contains control characters");
-    }
 
-    Ok(HttpRequest {
+    let mut budget = MAX_REQUEST_HEADER_BYTES;
+    let (method, path) = parse_request_line(&read_head_line(reader, &mut budget)?)?;
+    let mut request = Request {
         method,
         path,
-        host: parsed.host,
-        headers: parsed.headers,
-        content_length: parsed.content_length,
-        has_content_length: parsed.has_content_length,
-    })
+        host: String::new(),
+        headers: Vec::with_capacity(32),
+        connection_headers: Vec::new(),
+        content_length: None,
+        expects_continue: false,
+    };
+    loop {
+        let line = read_head_line(reader, &mut budget)?;
+        if line.is_empty() {
+            break;
+        }
+        if request.headers.len() >= MAX_REQUEST_HEADERS {
+            return Err(Refusal::new(
+                431,
+                format!("more than {MAX_REQUEST_HEADERS} headers"),
+            ));
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            request.add_header(name.trim(), value.trim())?;
+        }
+    }
+
+    if request.host.is_empty() {
+        return Err(Refusal::new(400, "missing Host header"));
+    }
+    Ok(Some(request))
 }
 
-/// Read and validate the HTTP request line, returning `(method, path)`.
-fn parse_request_line(
-    reader: &mut BufReader<TcpStream>,
-    total_read: &mut usize,
-) -> Result<(String, String)> {
-    let mut request_line = String::new();
-    // Bound the single-line read so a peer that sends a huge line with no
-    // newline can't grow the String past the header budget before the check.
-    let n = reader
+/// Read one line of the request head, without its line ending, and take its
+/// length off `budget`.
+fn read_head_line(reader: &mut impl BufRead, budget: &mut usize) -> Handled<String> {
+    let mut line = Vec::new();
+    // One byte more than allowed tells "too long" from "exactly at the limit".
+    let read = reader
         .by_ref()
-        .take(MAX_REQUEST_HEADER_BYTES as u64 + 1)
-        .read_line(&mut request_line)
-        .context("Failed to read HTTP request line")?;
-    *total_read += n;
-    if *total_read > MAX_REQUEST_HEADER_BYTES {
-        bail!("HTTP request headers too large");
+        .take(*budget as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .or_refuse(400, "cannot read request head")?;
+    *budget = budget.checked_sub(read).ok_or_else(|| {
+        Refusal::new(
+            431,
+            format!("request head exceeds {MAX_REQUEST_HEADER_BYTES} bytes"),
+        )
+    })?;
+    if line.pop() != Some(b'\n') {
+        return Err(Refusal::new(400, "connection closed inside request head"));
     }
+    let line = String::from_utf8(line).or_refuse(400, "request head is not UTF-8")?;
+    Ok(line.trim_end().to_string())
+}
 
-    let request_line = request_line.trim_end();
-    let parts: Vec<&str> = request_line.splitn(3, ' ').collect();
-    if parts.len() != 3 {
-        // Truncate on a char boundary — the request line is attacker-controlled
-        // and a byte slice could split a multibyte UTF-8 sequence and panic.
-        let preview: String = request_line.chars().take(64).collect();
-        bail!("Malformed HTTP request line (truncated: {preview:?})");
+impl Request {
+    fn add_header(&mut self, name: &str, value: &str) -> Handled<()> {
+        // A bare CR (LF can't occur inside a line) could read as a line break
+        // to the upstream and smuggle in a header of its own.
+        if [name, value].iter().any(|s| s.contains(['\r', '\0'])) {
+            return Err(Refusal::new(400, "control character in request header"));
+        }
+        let is = |other: &str| name.eq_ignore_ascii_case(other);
+        if is("host") {
+            self.host = value.to_string();
+        } else if is("content-length") {
+            let length = value
+                .parse()
+                .or_refuse(400, "invalid Content-Length header")?;
+            self.content_length = Some(length);
+        } else if is("transfer-encoding") {
+            return Err(Refusal::new(
+                411,
+                "Transfer-Encoding is not supported, send a Content-Length",
+            ));
+        } else if is("connection") {
+            self.connection_headers
+                .extend(value.split(',').map(|h| h.trim().to_string()));
+        } else if is("expect") {
+            self.expects_continue = value.eq_ignore_ascii_case("100-continue");
+        }
+        self.headers.push((name.to_string(), value.to_string()));
+        Ok(())
     }
-    let method = parts[0].to_string();
-    let path = parts[1].to_string();
-    if !parts[2].starts_with("HTTP/") {
-        bail!("Invalid HTTP version in request line");
-    }
+}
 
-    // Reject control characters in method/path — prevents HTTP response
-    // splitting and header injection via the request line.
-    if method.bytes().any(|b| b.is_ascii_control() || b == b' ') {
-        bail!("HTTP method contains invalid characters");
+/// Validate the HTTP request line, returning `(method, path)`.
+fn parse_request_line(line: &str) -> Handled<(String, String)> {
+    let mut parts = line.splitn(3, ' ');
+    let (Some(method), Some(path), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        // Escaped and shortened: the line is whatever the client sent.
+        let preview: String = line.chars().take(64).collect();
+        return Err(Refusal::new(
+            400,
+            format!("malformed request line {preview:?}"),
+        ));
+    };
+    if !version.starts_with("HTTP/1.") {
+        return Err(Refusal::new(400, "unsupported HTTP version"));
+    }
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Refusal::new(400, "invalid characters in HTTP method"));
     }
     if path.bytes().any(|b| b.is_ascii_control()) {
-        bail!("HTTP path contains control characters");
+        return Err(Refusal::new(400, "control character in request path"));
     }
 
-    // Reject methods that could be used for tunneling or reflection attacks.
-    // Case-insensitive: a lenient upstream may honor lowercase `trace`, which
-    // would reflect the injected `Authorization: <secret>` header straight back
-    // to the child — so `trace`/`track`/`connect` must be blocked too.
+    // TRACE makes the upstream echo the request, credential included, and
+    // CONNECT would tunnel past this proxy. Case-insensitive, because a lenient
+    // upstream may accept `trace`.
     if ["CONNECT", "TRACE", "TRACK"]
         .iter()
         .any(|m| method.eq_ignore_ascii_case(m))
     {
-        bail!("Blocked forbidden HTTP method: {method}");
+        return Err(Refusal::new(
+            405,
+            format!("{method} is not allowed; use the proxy's URL as the base URL"),
+        ));
     }
 
-    // Reject absolute URIs in the request path — a child sending
-    // "GET http://evil.com/ HTTP/1.1" with "Host: allowed.com" would
-    // pass the Host allowlist but could cause the upstream (or any
-    // intermediary) to follow the absolute URI, leaking the injected
-    // Authorization header to an attacker-controlled server.
-    if path.contains("://") {
-        bail!("Absolute URI in request path is forbidden");
-    }
-    if !path.starts_with('/') {
-        bail!("Request path must start with /");
+    // An absolute URI could make the upstream, or something in front of it, pass
+    // the request and its credential on to another server. In the query string a
+    // URL is just data.
+    let before_query = path.split('?').next().unwrap_or(path);
+    if !path.starts_with('/') || before_query.contains("://") {
+        return Err(Refusal::new(
+            400,
+            "the request target must be a path; use the proxy's URL as the base URL",
+        ));
     }
 
-    Ok((method, path))
+    Ok((method.to_string(), path.to_string()))
 }
 
-struct ParsedHeaders {
-    headers: Vec<(String, String)>,
-    host: String,
-    content_length: usize,
-    has_content_length: bool,
+// ─── Configuration ──────────────────────────────────────────────────────────
+
+/// Render upstreams for [`FORWARD_PROXY_UPSTREAMS_ENV`]:
+/// `domain=addr1;addr2|domain2=addr3`. None of the separators can appear in a
+/// validated domain (`[a-z0-9.-]`) or a `SocketAddr`.
+pub(crate) fn encode_upstreams(upstreams: &[(String, Vec<SocketAddr>)]) -> String {
+    upstreams
+        .iter()
+        .map(|(domain, addrs)| {
+            let addrs: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+            format!("{domain}={}", addrs.join(";"))
+        })
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
-/// Read HTTP headers up to the blank line that ends them.
-fn parse_headers(
-    reader: &mut BufReader<TcpStream>,
-    total_read: &mut usize,
-) -> Result<ParsedHeaders> {
-    let mut headers = Vec::with_capacity(32);
-    let mut host = String::new();
-    let mut content_length = 0_usize;
-    let mut has_content_length = false;
-
-    loop {
-        if headers.len() >= MAX_REQUEST_HEADERS {
-            bail!("Too many HTTP headers (max {MAX_REQUEST_HEADERS})");
-        }
-        let mut line = String::new();
-        // Bound each header line to the remaining header budget so a single
-        // newline-less line can't OOM the proxy (the cumulative check below
-        // only fires after the line is fully read).
-        let remaining = (MAX_REQUEST_HEADER_BYTES - *total_read) as u64 + 1;
-        let n = reader
-            .by_ref()
-            .take(remaining)
-            .read_line(&mut line)
-            .context("Failed to read HTTP header")?;
-        *total_read += n;
-        if *total_read > MAX_REQUEST_HEADER_BYTES {
-            bail!("HTTP request headers too large");
-        }
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = trimmed.split_once(':') {
-            let name = name.trim().to_string();
-            let value = value.trim().to_string();
-            if name.eq_ignore_ascii_case("host") {
-                host.clone_from(&value);
-            }
-            if name.eq_ignore_ascii_case("content-length") {
-                // Don't silently coerce a bad Content-Length to 0 — that would
-                // forward a body-less request and hide the malformed input.
-                content_length = value.parse().map_err(|_| {
-                    crate::error::Error::new(format!("Invalid Content-Length header: `{value}`"))
-                })?;
-                has_content_length = true;
-            }
-            if name.eq_ignore_ascii_case("transfer-encoding") {
-                // We only support Content-Length framing. A chunked body would
-                // otherwise be left unread and silently dropped, so reject it.
-                bail!("Transfer-Encoding is not supported by this proxy");
-            }
-            headers.push((name, value));
-        }
+fn parse_upstreams(raw: &str) -> Result<Vec<Upstream>> {
+    if raw.is_empty() {
+        bail!("Forward proxy received no upstream domains");
     }
-
-    Ok(ParsedHeaders {
-        headers,
-        host,
-        content_length,
-        has_content_length,
-    })
-}
-
-/// Parse the per-domain upstream map from the environment. Format is
-/// `domain=addr1;addr2|domain2=addr3` — one group per domain, addresses
-/// separated by `;`, groups by `|`. None of these separators can appear in a
-/// validated domain (`[a-z0-9.-]`) or a `SocketAddr` rendering, so the split
-/// is unambiguous.
-fn parse_upstream_map() -> Result<Vec<(String, Vec<SocketAddr>)>> {
-    let raw = std::env::var(FORWARD_PROXY_UPSTREAM_ADDRS_ENV)
-        .context(format!("{FORWARD_PROXY_UPSTREAM_ADDRS_ENV} not set"))?;
-    parse_upstream_map_str(&raw)
-}
-
-fn parse_upstream_map_str(raw: &str) -> Result<Vec<(String, Vec<SocketAddr>)>> {
-    let mut map = Vec::new();
-    for group in raw.split('|').filter(|g| !g.is_empty()) {
-        let (domain, addrs_raw) = group
-            .split_once('=')
-            .context(format!("Malformed upstream map entry: `{group}`"))?;
-        let mut addrs = Vec::new();
-        for part in addrs_raw.split(';').filter(|p| !p.is_empty()) {
-            addrs.push(
-                part.parse::<SocketAddr>()
-                    .context(format!("Invalid upstream address: `{part}`"))?,
-            );
-        }
-        if addrs.is_empty() {
-            bail!("Forward proxy domain `{domain}` has no upstream addresses");
-        }
-        map.push((domain.to_string(), addrs));
-    }
-    if map.is_empty() {
-        bail!("Forward proxy received empty upstream address set");
-    }
-    Ok(map)
+    raw.split('|')
+        .map(|group| {
+            let (domain, addrs) = group
+                .split_once('=')
+                .context(format!("Malformed upstream entry: `{group}`"))?;
+            let addrs = addrs
+                .split(';')
+                .map(|addr| {
+                    addr.parse::<SocketAddr>()
+                        .context(format!("Invalid upstream address: `{addr}`"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Upstream::new(domain, addrs)
+        })
+        .collect()
 }
 
 fn build_tls_config() -> Arc<rustls::ClientConfig> {
@@ -734,55 +931,475 @@ fn build_tls_config() -> Arc<rustls::ClientConfig> {
     Arc::new(config)
 }
 
-fn write_http_error(stream: &mut TcpStream, code: u16, message: &str) -> Result<()> {
-    let reason = match code {
-        403 => "Forbidden",
-        413 => "Payload Too Large",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        _ => "Error",
-    };
-    let body = format!("{code} {reason}: {message}\n");
-    let response = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream
-        .write_all(response.as_bytes())
-        .context("Failed to write HTTP error response")?;
-    stream.flush().context("Failed to flush HTTP error")?;
-    Ok(())
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
+    use std::time::Instant;
+
+    // ── A TLS upstream on loopback ──
+
+    /// Accepts any certificate, so that the test upstream needs none on disk.
+    #[derive(Debug)]
+    struct AcceptAny;
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+        {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]
+        }
+    }
+
+    fn test_client_config() -> Arc<rustls::ClientConfig> {
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAny))
+                .with_no_client_auth(),
+        )
+    }
+
+    fn test_server_config() -> Arc<rustls::ServerConfig> {
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &ring::rand::SystemRandom::new(),
+        )
+        .unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec());
+        let provider = crate::tls::provider();
+        let key = provider.key_provider.load_private_key(key.into()).unwrap();
+        let certificate = rustls::pki_types::CertificateDer::from(vec![0_u8]);
+        let identity = rustls::sign::CertifiedKey::new(vec![certificate], key);
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(identity))),
+        )
+    }
+
+    /// Start an upstream that reads one request and answers it with
+    /// `answer(request)`. An empty answer closes the connection.
+    fn upstream(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = test_server_config();
+        let answer = Arc::new(answer);
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let (config, answer) = (Arc::clone(&config), Arc::clone(&answer));
+                std::thread::spawn(move || {
+                    let connection = rustls::ServerConnection::new(config).unwrap();
+                    let mut tls = rustls::StreamOwned::new(connection, tcp.unwrap());
+                    let mut seen = Vec::new();
+                    let mut buf = [0_u8; 4096];
+                    while !is_complete(&seen) {
+                        match tls.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => seen.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = tls.write_all(answer(std::str::from_utf8(&seen).unwrap()).as_bytes());
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                });
+            }
+        });
+        addr
+    }
+
+    fn is_complete(request: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(request);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .map_or(0, |v| v.parse().unwrap());
+        body.len() >= length
+    }
+
+    /// Answers with the request it received, so that tests can inspect it.
+    fn echo(request: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{request}",
+            request.len()
+        )
+    }
+
+    fn secret(value: &str) -> SecureToken {
+        SecureToken::from_string(value.to_string()).unwrap()
+    }
+
+    fn bearer(value: &str) -> Credential {
+        Credential {
+            prefix: "Bearer ".to_string(),
+            base64: false,
+            secret: secret(value),
+        }
+    }
+
+    fn proxy(credential: Option<Credential>, upstreams: &[(&str, Vec<SocketAddr>)]) -> Proxy {
+        Proxy {
+            upstreams: upstreams
+                .iter()
+                .map(|(domain, addrs)| Upstream::new(domain, addrs.clone()).unwrap())
+                .collect(),
+            credential,
+            tls: test_client_config(),
+        }
+    }
+
+    /// Run `proxy` the way `run_internal` does and return its ports.
+    fn start(proxy: Proxy) -> Vec<SocketAddr> {
+        let listeners: Vec<TcpListener> = proxy
+            .upstreams
+            .iter()
+            .map(|_| {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                listener
+            })
+            .collect();
+        let addrs = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let pool = Pool::new(proxy);
+        std::thread::spawn(move || {
+            accept_loop(&listeners, std::os::unix::process::parent_id(), pool)
+        });
+        addrs
+    }
+
+    fn send(addr: SocketAddr, request: &str) -> String {
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    fn get(addr: SocketAddr, host: &str) -> String {
+        send(addr, &format!("GET /pkg HTTP/1.1\r\nHost: {host}\r\n\r\n"))
+    }
+
+    // ── Routing ──
 
     #[test]
-    fn ready_line_round_trips() {
-        let mut buf = Vec::new();
-        writeln!(buf, "{FORWARD_PROXY_READY_MAGIC}\t127.0.0.1:9999").unwrap();
-        let addr = read_ready_line(buf.as_slice()).unwrap();
-        assert_eq!(addr, "127.0.0.1:9999".parse::<SocketAddr>().unwrap());
+    fn a_plain_base_url_reaches_the_domain_behind_the_port() {
+        let server = upstream(echo);
+        let ports = start(proxy(
+            Some(bearer("s3cret")),
+            &[("one.test", vec![server]), ("two.test", vec![server])],
+        ));
+        for (port, domain) in ports.iter().zip(["one.test", "two.test"]) {
+            for host in [port.to_string(), format!("localhost:{}", port.port())] {
+                let response = get(*port, &host);
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(
+                    response.contains(&format!("\r\nHost: {domain}\r\n")),
+                    "{response}"
+                );
+                assert!(
+                    response.contains("\r\nAuthorization: Bearer s3cret\r\n"),
+                    "{response}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_may_name_any_domain_of_the_proxy() {
+        let server = upstream(echo);
+        let ports = start(proxy(
+            None,
+            &[("one.test", vec![server]), ("two.test", vec![server])],
+        ));
+        for host in ["two.test", "TWO.test:8080"] {
+            let response = get(ports[0], host);
+            // Exactly the configured domain, whatever the client added to it.
+            assert!(response.contains("\r\nHost: two.test\r\n"), "{response}");
+        }
+    }
+
+    #[test]
+    fn other_hosts_are_refused_without_contacting_the_upstream() {
+        static CONTACTS: AtomicU32 = AtomicU32::new(0);
+        let server = upstream(|request| {
+            CONTACTS.fetch_add(1, Ordering::SeqCst);
+            echo(request)
+        });
+        let port = start(proxy(Some(bearer("s")), &[("one.test", vec![server])]))[0];
+        for (host, status) in [
+            ("evil.test", 403),
+            ("one.test.evil.test", 403),
+            ("one.test:80@evil.test", 400),
+            ("one.test:443.evil.test", 400),
+        ] {
+            let response = get(port, host);
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{host}: {response}"
+            );
+        }
+        assert_eq!(CONTACTS.load(Ordering::SeqCst), 0);
+    }
+
+    // ── Credentials and headers ──
+
+    #[test]
+    fn the_credential_replaces_the_clients_own() {
+        let server = upstream(echo);
+        let request = "GET / HTTP/1.1\r\nHost: one.test\r\nauthorization: Bearer mine\r\n\r\n";
+
+        let port = start(proxy(Some(bearer("s3cret")), &[("one.test", vec![server])]))[0];
+        let response = send(port, request);
+        assert!(response.contains("Bearer s3cret"), "{response}");
+        assert!(!response.contains("mine"), "{response}");
+
+        let basic = Credential {
+            prefix: "Basic ".to_string(),
+            base64: true,
+            secret: secret("user:pass"),
+        };
+        let port = start(proxy(Some(basic), &[("one.test", vec![server])]))[0];
+        let response = send(port, request);
+        assert!(
+            response.contains("\r\nAuthorization: Basic dXNlcjpwYXNz\r\n"),
+            "{response}"
+        );
+        assert!(!response.contains("mine"), "{response}");
+    }
+
+    #[test]
+    fn without_a_credential_the_clients_own_is_kept() {
+        let server = upstream(echo);
+        let port = start(proxy(None, &[("one.test", vec![server])]))[0];
+        let response = send(
+            port,
+            "GET / HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer mine\r\n\r\n",
+        );
+        assert!(
+            response.contains("\r\nAuthorization: Bearer mine\r\n"),
+            "{response}"
+        );
+    }
+
+    #[test]
+    fn hop_by_hop_headers_stay_with_the_client_connection() {
+        let request = parse(
+            "GET / HTTP/1.1\r\nHost: one.test\r\nConnection: X-Drop, keep-alive\r\n\
+             X-Drop: 1\r\nKeep-Alive: timeout=5\r\nProxy-Authorization: Basic zzz\r\n\
+             TE: trailers\r\nUpgrade: h2c\r\nX-Keep: 1\r\n\r\n",
+        )
+        .unwrap();
+        let head = proxy(None, &[]).request_head(&request, "one.test");
+        assert_eq!(
+            String::from_utf8(head).unwrap(),
+            "GET / HTTP/1.1\r\nHost: one.test\r\nX-Keep: 1\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn appending_a_credential_never_moves_the_buffer_afterwards() {
+        let request = parse("GET / HTTP/1.1\r\nHost: one.test\r\n\r\n").unwrap();
+        let long = "x".repeat(60_000);
+        for base64 in [false, true] {
+            let credential = Credential {
+                prefix: "Basic ".to_string(),
+                base64,
+                secret: secret(&long),
+            };
+            let mut head = Vec::with_capacity(1);
+            credential.append_to(&mut head);
+            assert!(head.capacity() - head.len() >= 2, "no room for the end");
+        }
+        let head = proxy(Some(bearer(&long)), &[]).request_head(&request, "one.test");
+        assert!(head.ends_with(b"xxx\r\n\r\n"), "credential line incomplete");
+    }
+
+    // ── Concurrency and failover ──
+
+    #[test]
+    fn idle_connections_do_not_hold_up_requests() {
+        let server = upstream(echo);
+        let port = start(proxy(None, &[("one.test", vec![server])]))[0];
+        let idle: Vec<TcpStream> = (0..8).map(|_| TcpStream::connect(port).unwrap()).collect();
+        let started = Instant::now();
+        let response = get(port, "one.test");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            started.elapsed() < HEAD_TIMEOUT / 2,
+            "waited {:?} behind idle connections",
+            started.elapsed()
+        );
+        drop(idle);
+    }
+
+    #[test]
+    fn requests_are_served_in_parallel() {
+        const DELAY: Duration = Duration::from_millis(400);
+        let server = upstream(|request| {
+            std::thread::sleep(DELAY);
+            echo(request)
+        });
+        let port = start(proxy(None, &[("one.test", vec![server])]))[0];
+        let started = Instant::now();
+        let clients: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(move || get(port, "one.test")))
+            .collect();
+        for client in clients {
+            let response = client.join().unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+        // One after another they would need eight times the delay.
+        assert!(
+            started.elapsed() < DELAY * 4,
+            "8 requests took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn idle_workers_are_reused() {
+        let server = upstream(echo);
+        let mut pool = Pool::new(proxy(None, &[("one.test", vec![server])]));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for _ in 0..5 {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            pool.dispatch((listener.accept().unwrap().0, 0)).unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: one.test\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            while pool.idle.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(pool.started, 1);
+    }
+
+    #[test]
+    fn a_dead_address_is_skipped_and_remembered() {
+        let dead = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let alive = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = Upstream::new("one.test", vec![dead, alive.local_addr().unwrap()]).unwrap();
+        let tcp = upstream.connect().unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), alive.local_addr().unwrap());
+        assert_eq!(upstream.preferred.load(Ordering::Relaxed), 1);
+
+        let none = Upstream::new("one.test", vec![dead]).unwrap();
+        assert_eq!(none.connect().unwrap_err().status, 502);
+    }
+
+    // ── Bodies and responses ──
+
+    #[test]
+    fn expect_100_continue_is_answered_before_the_body_is_sent() {
+        let server = upstream(echo);
+        let port = start(proxy(None, &[("one.test", vec![server])]))[0];
+        let mut client = TcpStream::connect(port).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(
+                b"PUT /up HTTP/1.1\r\nHost: one.test\r\nContent-Length: 5\r\n\
+                  Expect: 100-continue\r\n\r\n",
+            )
+            .unwrap();
+        let mut interim = [0_u8; 25];
+        client.read_exact(&mut interim).unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        client.write_all(b"hello").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("\r\n\r\nhello"), "{response}");
+        assert!(!response.contains("Expect"), "{response}");
+    }
+
+    #[test]
+    fn an_oversized_body_is_refused_with_413_that_the_client_can_read() {
+        let port = start(proxy(None, &[("one.test", vec![])]))[0];
+        let length = MAX_REQUEST_BODY_BYTES + 1;
+        let mut client = TcpStream::connect(port).unwrap();
+        write!(
+            client,
+            "PUT / HTTP/1.1\r\nHost: one.test\r\nContent-Length: {length}\r\n\r\n"
+        )
+        .unwrap();
+        // Like many HTTP libraries, send everything before looking for an answer.
+        stream_exact(&mut std::io::repeat(b'x'), &mut client, length).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+    }
+
+    #[test]
+    fn an_upstream_that_says_nothing_is_reported_as_502() {
+        let server = upstream(|_| String::new());
+        let port = start(proxy(None, &[("one.test", vec![server])]))[0];
+        let response = get(port, "one.test");
+        assert!(response.starts_with("HTTP/1.1 502 "), "{response}");
+    }
+
+    #[test]
+    fn a_connection_that_sends_nothing_is_closed_without_an_answer() {
+        let port = start(proxy(None, &[("one.test", vec![])]))[0];
+        let mut client = TcpStream::connect(port).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert_eq!(response, "");
     }
 
     #[test]
     fn stream_exact_copies_exact_bytes_across_chunks() {
         // Larger than the 16 KiB internal buffer to exercise the chunk loop,
         // and with trailing bytes that must NOT be copied.
-        let src: Vec<u8> = (0..40_000).map(|i| u8::try_from(i % 256).unwrap()).collect();
+        let src: Vec<u8> = (0..40_000)
+            .map(|i| u8::try_from(i % 256).unwrap())
+            .collect();
         let mut reader = src.as_slice();
         let mut out: Vec<u8> = Vec::new();
         stream_exact(&mut reader, &mut out, 30_000).unwrap();
@@ -797,182 +1414,202 @@ mod tests {
         let src = [1_u8, 2, 3];
         let mut reader = src.as_slice();
         let mut out: Vec<u8> = Vec::new();
-        assert!(stream_exact(&mut reader, &mut out, 10).is_err());
+        stream_exact(&mut reader, &mut out, 10).unwrap_err();
     }
 
+    // ── Who may connect ──
+
+    #[cfg(target_os = "linux")]
     #[test]
-    fn rejects_malformed_ready_line() {
-        let buf = b"WRONG_MAGIC\t127.0.0.1:9999\n";
-        read_ready_line(&buf[..]).unwrap_err();
-    }
-
-    #[test]
-    fn constant_time_eq_works() {
-        assert!(constant_time_eq(b"hello", b"hello"));
-        assert!(!constant_time_eq(b"hello", b"world"));
-        assert!(!constant_time_eq(b"hello", b"hell"));
-    }
-
-    /// Helper: feed raw bytes into `parse_http_request` via a loopback socket pair.
-    fn parse_raw_request(raw: &[u8]) -> Result<HttpRequest> {
+    fn socket_owner_finds_ipv4_and_dual_stack_clients() {
+        // SAFETY: geteuid() takes no arguments and always succeeds.
+        #[allow(unsafe_code)]
+        let own = unsafe { libc::geteuid() };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut client = TcpStream::connect(addr).unwrap();
-        client.write_all(raw).unwrap();
-        drop(client);
-        let (server, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(server);
-        parse_http_request(&mut reader)
-    }
-
-    #[test]
-    fn rejects_absolute_uri_in_path() {
-        let req = parse_raw_request(b"GET http://evil.com/ HTTP/1.1\r\nHost: allowed.com\r\n\r\n");
-        let err = req.unwrap_err();
-        assert!(
-            err.msg().contains("Absolute URI") || err.msg().contains("must start with /"),
-            "expected path rejection, got: {err}"
-        );
-    }
-
-    #[test]
-    fn rejects_path_not_starting_with_slash() {
-        let req = parse_raw_request(b"GET evil.com/path HTTP/1.1\r\nHost: allowed.com\r\n\r\n");
-        req.unwrap_err();
-    }
-
-    #[test]
-    fn rejects_connect_method() {
-        let req = parse_raw_request(b"CONNECT evil.com:443 HTTP/1.1\r\nHost: evil.com\r\n\r\n");
-        let err = req.unwrap_err();
-        assert!(
-            err.msg().contains("forbidden"),
-            "expected method rejection, got: {err}"
-        );
-    }
-
-    #[test]
-    fn rejects_trace_method() {
-        let req = parse_raw_request(b"TRACE / HTTP/1.1\r\nHost: example.com\r\n\r\n");
-        req.unwrap_err();
-    }
-
-    #[test]
-    fn rejects_method_with_control_chars() {
-        let req = parse_raw_request(b"GET\x00DROP / HTTP/1.1\r\nHost: example.com\r\n\r\n");
-        req.unwrap_err();
-    }
-
-    #[test]
-    fn rejects_path_with_control_chars() {
-        let req = parse_raw_request(b"GET /\x00evil HTTP/1.1\r\nHost: example.com\r\n\r\n");
-        req.unwrap_err();
-    }
-
-    #[test]
-    fn rejects_host_with_control_chars() {
-        let req = parse_raw_request(b"GET / HTTP/1.1\r\nHost: example.com\r\nevil\r\n\r\n");
-        // The \r\n in Host causes read_line to split, so Host = "example.com"
-        // and "evil" becomes a separate (headerless) line that's ignored.
-        // This is safe — but let's verify the parsed Host is clean.
-        let parsed = req.unwrap();
-        assert_eq!(parsed.host, "example.com");
-    }
-
-    #[test]
-    fn rejects_oversized_headers() {
-        let mut req = b"GET / HTTP/1.1\r\nHost: example.com\r\n".to_vec();
-        // Add headers until we exceed MAX_REQUEST_HEADER_BYTES (16 KiB)
-        for i in 0..200 {
-            req.extend_from_slice(format!("X-Pad-{i}: {}\r\n", "A".repeat(100)).as_bytes());
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), addr.port()));
+        for target in [addr, mapped] {
+            let _client = TcpStream::connect(target).unwrap();
+            let (accepted, _) = listener.accept().unwrap();
+            let (SocketAddr::V4(peer), SocketAddr::V4(local)) = (
+                accepted.peer_addr().unwrap(),
+                accepted.local_addr().unwrap(),
+            ) else {
+                panic!("the listener is IPv4");
+            };
+            assert_eq!(socket_owner(peer, local).unwrap(), Some(own), "{target}");
+            assert_eq!(identify(&accepted).unwrap(), Peer::OwnUser, "{target}");
         }
-        req.extend_from_slice(b"\r\n");
-        let result = parse_raw_request(&req);
-        result.unwrap_err();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_closed_client_has_no_owner() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        drop(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (accepted, _) = listener.accept().unwrap();
+        assert_eq!(identify(&accepted).unwrap(), Peer::Gone);
+    }
+
+    // ── Request parsing ──
+
+    fn parse(raw: &str) -> Handled<Request> {
+        read_request(&mut raw.as_bytes()).map(|request| request.expect("a request was sent"))
     }
 
     #[test]
     fn accepts_valid_get_request() {
-        let req = parse_raw_request(
-            b"GET /v2/package HTTP/1.1\r\nHost: registry.npmjs.org\r\nAccept: application/json\r\n\r\n",
-        );
-        let parsed = req.unwrap();
-        assert_eq!(parsed.method, "GET");
-        assert_eq!(parsed.path, "/v2/package");
-        assert_eq!(parsed.host, "registry.npmjs.org");
-        assert_eq!(parsed.content_length, 0);
+        let request = parse(
+            "GET /v2/package HTTP/1.1\r\nHost: registry.npmjs.org\r\nAccept: application/json\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/v2/package");
+        assert_eq!(request.host, "registry.npmjs.org");
+        assert_eq!(request.content_length, None);
     }
 
     #[test]
     fn parses_content_length() {
-        let req = parse_raw_request(
-            b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 42\r\n\r\n",
-        );
-        let parsed = req.unwrap();
-        assert_eq!(parsed.content_length, 42);
+        let request =
+            parse("POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 42\r\n\r\n");
+        assert_eq!(request.unwrap().content_length, Some(42));
     }
 
     #[test]
-    fn rejects_chunked_transfer_encoding() {
-        // A chunked body would otherwise be left unread and silently dropped.
-        let req = parse_raw_request(
-            b"POST /upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
-        );
-        let err = req.unwrap_err();
+    fn keeps_an_explicit_zero_content_length() {
+        let request =
+            parse("POST / HTTP/1.1\r\nHost: one.test\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let head = proxy(None, &[]).request_head(&request, "one.test");
         assert!(
-            err.msg().contains("Transfer-Encoding"),
-            "expected transfer-encoding rejection, got: {err}"
+            String::from_utf8(head)
+                .unwrap()
+                .contains("\r\nContent-Length: 0\r\n"),
+            "some servers answer 411 without it"
         );
     }
 
     #[test]
-    fn rejects_unparseable_content_length() {
-        // A bad Content-Length must error, not silently coerce to 0 (which
-        // would forward a body-less request and hide the malformed input).
-        let req = parse_raw_request(
-            b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: notanumber\r\n\r\n",
-        );
-        let err = req.unwrap_err();
-        assert!(
-            err.msg().contains("Content-Length"),
-            "expected content-length rejection, got: {err}"
-        );
+    fn a_url_in_the_query_is_data() {
+        let request =
+            parse("GET /login?next=https://a.b/c HTTP/1.1\r\nHost: example.com\r\n\r\n").unwrap();
+        assert_eq!(request.path, "/login?next=https://a.b/c");
     }
 
     #[test]
-    fn upstream_map_round_trips_multiple_domains() {
-        let raw =
-            "api.github.com=140.82.121.6:443;140.82.121.5:443|uploads.github.com=140.82.121.9:443";
-        let map = parse_upstream_map_str(raw).unwrap();
-        assert_eq!(map.len(), 2);
-        assert_eq!(map[0].0, "api.github.com");
-        assert_eq!(map[0].1.len(), 2);
-        assert_eq!(map[1].0, "uploads.github.com");
+    fn refuses_bad_requests_with_the_right_status() {
+        for (raw, status) in [
+            // absolute and relative targets
+            ("GET http://evil.com/ HTTP/1.1\r\nHost: a.test\r\n\r\n", 400),
+            (
+                "GET /http://evil.com/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+                400,
+            ),
+            ("GET evil.com/path HTTP/1.1\r\nHost: a.test\r\n\r\n", 400),
+            // methods that reflect the credential or leave the proxy
+            (
+                "CONNECT evil.com:443 HTTP/1.1\r\nHost: evil.com\r\n\r\n",
+                405,
+            ),
+            ("TRACE / HTTP/1.1\r\nHost: a.test\r\n\r\n", 405),
+            ("trace / HTTP/1.1\r\nHost: a.test\r\n\r\n", 405),
+            // control characters
+            ("GET\0DROP / HTTP/1.1\r\nHost: a.test\r\n\r\n", 400),
+            ("GET /\0evil HTTP/1.1\r\nHost: a.test\r\n\r\n", 400),
+            (
+                "GET / HTTP/1.1\r\nHost: a.test\r\nX: a\rAuthorization: b\r\n\r\n",
+                400,
+            ),
+            // framing the proxy can't pass on
+            (
+                "POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+                411,
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding : chunked\r\n\r\n",
+                411,
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: notanumber\r\n\r\n",
+                400,
+            ),
+            // incomplete
+            ("GET / HTTP/1.1\r\n\r\n", 400),
+            ("GET / HTTP/1.1\r\nHost: a.test\r\n", 400),
+            ("GET / HTTP/1.1\r\nHost: a.te", 400),
+            ("garbage\r\n\r\n", 400),
+        ] {
+            assert_eq!(parse(raw).unwrap_err().status, status, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_without_a_colon_does_not_reach_the_host() {
+        let request = parse("GET / HTTP/1.1\r\nHost: example.com\r\nevil\r\n\r\n").unwrap();
+        assert_eq!(request.host, "example.com");
+    }
+
+    #[test]
+    fn refuses_oversized_heads() {
+        let many = format!(
+            "GET / HTTP/1.1\r\nHost: a.test\r\n{}\r\n",
+            "X: 1\r\n".repeat(MAX_REQUEST_HEADERS + 1)
+        );
+        let long = format!(
+            "GET / HTTP/1.1\r\nHost: a.test\r\nX: {}\r\n\r\n",
+            "a".repeat(MAX_REQUEST_HEADER_BYTES)
+        );
+        let endless = "A".repeat(2 * MAX_REQUEST_HEADER_BYTES);
+        for raw in [many, long, endless] {
+            assert_eq!(parse(&raw).unwrap_err().status, 431);
+        }
+    }
+
+    // ── Configuration ──
+
+    #[test]
+    fn ready_line_round_trips() {
+        let line = format!("{FORWARD_PROXY_READY_MAGIC}\t127.0.0.1:9999,127.0.0.1:9998\n");
         assert_eq!(
-            map[1].1[0],
-            "140.82.121.9:443".parse::<SocketAddr>().unwrap()
+            read_ready_line(line.as_bytes()).unwrap(),
+            vec![
+                "127.0.0.1:9999".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:9998".parse().unwrap()
+            ]
         );
     }
 
     #[test]
-    fn upstream_map_selects_addr_for_requested_host() {
-        // Regression: a request to the second domain must dial that domain's
-        // IP, not whichever domain happened to be listed first.
-        let map = parse_upstream_map_str("a.example.com=10.0.0.1:443|b.example.com=10.0.0.2:443")
-            .unwrap();
-        let pick = |host: &str| {
-            map.iter()
-                .find(|(d, _)| d.eq_ignore_ascii_case(host))
-                .and_then(|(_, addrs)| addrs.first())
-                .copied()
-        };
-        assert_eq!(pick("b.example.com"), Some("10.0.0.2:443".parse().unwrap()));
-        assert_eq!(pick("A.EXAMPLE.COM"), Some("10.0.0.1:443".parse().unwrap()));
-        assert_eq!(pick("c.example.com"), None);
+    fn rejects_malformed_ready_line() {
+        for line in ["WRONG_MAGIC\t127.0.0.1:9999\n", "", "nonsense\n"] {
+            read_ready_line(line.as_bytes()).unwrap_err();
+        }
     }
 
     #[test]
-    fn upstream_map_rejects_empty() {
-        parse_upstream_map_str("").unwrap_err();
+    fn upstreams_round_trip_in_order() {
+        let given: Vec<(String, Vec<SocketAddr>)> = vec![
+            (
+                "uploads.github.com".to_string(),
+                vec!["140.82.121.9:443".parse().unwrap()],
+            ),
+            (
+                "api.github.com".to_string(),
+                vec![
+                    "140.82.121.6:443".parse().unwrap(),
+                    "[2001:db8::1]:443".parse().unwrap(),
+                ],
+            ),
+        ];
+        let parsed = parse_upstreams(&encode_upstreams(&given)).unwrap();
+        let parsed: Vec<_> = parsed.into_iter().map(|u| (u.domain, u.addrs)).collect();
+        assert_eq!(parsed, given);
+    }
+
+    #[test]
+    fn rejects_unusable_upstreams() {
+        for raw in ["", "one.test", "one.test=", "one.test=nonsense"] {
+            assert!(parse_upstreams(raw).is_err(), "{raw:?} must be rejected");
+        }
     }
 }
