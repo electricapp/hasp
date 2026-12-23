@@ -1,4 +1,5 @@
 use crate::error::{Context, Result, bail};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -182,8 +183,70 @@ pub(crate) fn load_yaml_guarded(content: &str) -> Result<Vec<Yaml>> {
 fn parse_yaml(content: &str) -> Result<(Vec<Yaml>, VersionComments)> {
     // The parser would make a byte order mark part of the first key.
     let content = content.trim_start_matches('\u{feff}');
-    let comments = walk_yaml(content)?;
-    Ok((YamlLoader::load_from_str(content)?, comments))
+    let (content, comments) = match walk_yaml(content) {
+        Ok(comments) => (Cow::Borrowed(content), comments),
+        Err(rejected) => {
+            let content = indent_continued_lines(content).ok_or(rejected)?;
+            let comments = walk_yaml(&content)?;
+            (Cow::Owned(content), comments)
+        }
+    };
+    Ok((YamlLoader::load_from_str(&content)?, comments))
+}
+
+/// Indent the lines that the parser rejects for being too far left inside
+/// `[...]`, `{...}` or a quoted string. `None` if something else is wrong with
+/// `content`.
+///
+/// YAML asks for those lines to be indented, but GitHub's parser does not, and
+/// a closing bracket below its key is a common style. In both places leading
+/// spaces mean nothing, so adding some never changes what the document says.
+fn indent_continued_lines(content: &str) -> Option<String> {
+    use yaml_rust2::scanner::Scanner;
+
+    /// Every pass finds one line, so this bounds the work for a large file with
+    /// many of them. A 100 KB file can still have over 300.
+    const MAX_BYTES_READ: usize = 32 * 1024 * 1024;
+    /// More than any real indentation. Doubled if a line turns out to need more.
+    const PADDING: usize = 64;
+
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let mut padding = vec![0; lines.len()];
+    let mut text = content.to_string();
+    let mut bytes_read = 0;
+    while bytes_read <= MAX_BYTES_READ {
+        bytes_read += text.len();
+        let mut scanner = Scanner::new(text.chars());
+        // The iterator ends at the first error.
+        scanner.by_ref().for_each(drop);
+        let Some(error) = scanner.get_error() else {
+            return Some(text);
+        };
+        // Lines count from 1.
+        let line = error.marker().line().checked_sub(1)?;
+        match error.info() {
+            // The scanner has these only for lines inside a flow collection.
+            "invalid indentation" | "invalid indentation in flow construct" => {
+                let current = padding.get_mut(line)?;
+                *current = (*current * 2).max(PADDING);
+            }
+            // Reported where the string starts. The line that is too far left
+            // comes later but before the string ends, so the lines up to it can
+            // be padded one after the other. The start is itself far enough
+            // right, so its column is enough for them too.
+            "invalid indentation in quoted scalar" => {
+                let next = padding.iter_mut().skip(line + 1).find(|p| **p == 0)?;
+                *next = error.marker().col() + 1;
+            }
+            _ => return None,
+        }
+        text.clear();
+        for (line, padding) in lines.iter().zip(&padding) {
+            text.extend(std::iter::repeat_n(' ', *padding));
+            text.push_str(line);
+        }
+    }
+    None
 }
 
 /// Size and depth a node has once every alias in it is expanded.
@@ -1428,6 +1491,62 @@ runs:
             result.skipped_refs[0].kind,
             SkippedRefKind::RemoteReusableWorkflow
         );
+    }
+
+    #[test]
+    fn continued_lines_may_be_indented_less_than_their_key() {
+        let indented = "on: push\njobs:\n  a:\n    strategy:\n      matrix:\n        os: [\n          x,\n          {b: 1}\n          ]\n    steps:\n      - run: '[ ]'\n";
+        // Every way to pull those lines to the left means the same.
+        for unindented in [
+            indented.replace("          ]", "        ]"),
+            indented.replace("          ]", "]"),
+            indented.replace("          ", ""),
+        ] {
+            assert_ne!(unindented, indented);
+            assert_eq!(
+                load_yaml_guarded(&unindented).unwrap(),
+                load_yaml_guarded(indented).unwrap(),
+                "{unindented}"
+            );
+        }
+        // A key deeper than the first padding.
+        let deep = " ".repeat(100);
+        let docs = load_yaml_guarded(&format!("a:\n{deep}b: [\n1\n]\n")).unwrap();
+        assert_eq!(docs[0]["a"]["b"][0].as_i64(), Some(1));
+        // Quoted text that continues on the next line keeps its meaning.
+        let docs = load_yaml_guarded("a:\n  b: [\n\"x\n  y\"\n]\n").unwrap();
+        assert_eq!(docs[0]["a"]["b"][0].as_str(), Some("x y"));
+        let far = " ".repeat(200);
+        for (text, value) in [
+            (
+                "a:\n  b:\n    c: \"x\ny\n\n  z\"\n    d: 1\n".to_string(),
+                "x y\nz",
+            ),
+            ("a:\n  b:\n    c: 'x\n y'\n    d: 1\n".to_string(), "x y"),
+            (format!("a:\n  b:\n{far}c: \"x\ny\"\n{far}d: 1\n"), "x y"),
+        ] {
+            let docs = load_yaml_guarded(&text).unwrap();
+            assert_eq!(docs[0]["a"]["b"]["c"].as_str(), Some(value), "{text}");
+            assert_eq!(docs[0]["a"]["b"]["d"].as_i64(), Some(1), "{text}");
+        }
+    }
+
+    #[test]
+    fn other_yaml_errors_stay_errors() {
+        for bad in [
+            "a: [\n1\n",
+            "a:\n  - b\n c: d\n",
+            "a: ]\n",
+            "a: [\n1\n}\n",
+            "a: [\n---\n]\n",
+        ] {
+            assert!(load_yaml_guarded(bad).is_err(), "{bad:?}");
+        }
+        // A large file with more such lines than hasp is willing to repair.
+        let many = format!("a:\n  b: [\n{}]\n", "1,\n".repeat(200_000));
+        let begun = std::time::Instant::now();
+        assert!(load_yaml_guarded(&many).is_err(), "should give up");
+        assert!(begun.elapsed().as_secs() < 30, "took {:?}", begun.elapsed());
     }
 
     #[test]
