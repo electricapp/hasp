@@ -494,19 +494,13 @@ pub(crate) fn run_tree(args: &crate::cli::Args) -> crate::error::Result<()> {
             crate::policy::Policy::default()
         }
     };
-    let mut findings = crate::audit::run(&scan.workflow_docs, &scan.action_refs, &policy.checks);
-    if !policy.checks.untrusted_sources.is_off() {
-        let owners = crate::policy::Policy::effective_list(
-            policy.trust.owners.as_ref(),
-            crate::audit::builtin_trusted_owners(),
-        );
-        crate::audit::check_untrusted_sources(
-            &scan.action_refs,
-            &mut findings,
-            policy.checks.untrusted_sources,
-            &owners,
-        );
-    }
+    let findings = crate::audit::run(
+        &scan.workflow_docs,
+        &scan.action_refs,
+        &scan.action_docs,
+        &policy.checks,
+        &policy.trust_lists(),
+    );
 
     let workflow_files: Vec<PathBuf> = scan.workflow_docs.iter().map(|(p, _)| p.clone()).collect();
 

@@ -1,4 +1,4 @@
-use crate::audit::{self, AuditFinding, Check, Severity};
+use crate::audit::{AuditFinding, Check, Severity, TrustLists};
 use crate::error::{Context, Result, bail};
 use crate::scanner::RefKind;
 use std::collections::{HashMap, HashSet};
@@ -46,6 +46,7 @@ fn check_provenance_with_api_at(
     now_seconds: i64,
     policy: &crate::policy::Policy,
 ) -> Vec<AuditFinding> {
+    let trust = policy.trust_lists();
     let mut findings = Vec::new();
     let mut checked: HashMap<CommitKey, ProvenanceSnapshot> = HashMap::new();
     let mut repo_infos: HashMap<RepoKey, RepoInfo> = HashMap::new();
@@ -154,7 +155,7 @@ fn check_provenance_with_api_at(
         let provenance_config = &resolved.checks.provenance;
 
         if repo_reputation_checked.insert(repo_key)
-            && !audit::is_trusted_owner(&result.action_ref.owner)
+            && !trust.is_trusted_owner(&result.action_ref.owner)
         {
             if !provenance_config.recent_repo.is_off()
                 && let Some(created_at_str) = created_at
@@ -299,6 +300,7 @@ fn check_provenance_with_api_at(
                         resolved.min_sha_age_seconds,
                         resolved.security_action_min_sha_age_seconds,
                         provenance_config.fresh_commit,
+                        &trust,
                     )
                 })
             };
@@ -307,7 +309,7 @@ fn check_provenance_with_api_at(
             }
 
             if !provenance_config.fresh_commit.is_off()
-                && !audit::is_trusted_owner(&result.action_ref.owner)
+                && !trust.is_trusted_owner(&result.action_ref.owner)
                 && age_policy_finding.is_none()
                 && let Some(commit_seconds) = commit_seconds
             {
@@ -433,7 +435,7 @@ fn check_provenance_with_api_at(
                     });
                 }
                 SlsaCheckOutcome::NoAttestation
-                    if !audit::is_trusted_owner(&result.action_ref.owner) =>
+                    if !trust.is_trusted_owner(&result.action_ref.owner) =>
                 {
                     findings.push(AuditFinding {
                         check: Check::SlsaAttestation,
@@ -736,9 +738,10 @@ fn build_commit_age_policy_finding(
     min_sha_age_seconds: Option<i64>,
     security_action_min_sha_age_seconds: Option<i64>,
     level: crate::policy::CheckLevel,
+    trust: &TrustLists,
 ) -> Option<AuditFinding> {
     let base_required_age = min_sha_age_seconds.unwrap_or(0);
-    let privileged_required_age = if audit::is_privileged_action(
+    let privileged_required_age = if trust.is_privileged_action(
         &result.action_ref.owner,
         &result.action_ref.repo,
         result.action_ref.path.as_deref(),

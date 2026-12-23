@@ -708,22 +708,13 @@ fn run_internal_scan(args: &cli::Args) -> Result<()> {
     let scan = scanner::scan_directory_with_integrity(&canonical_dir, expected_hashes)?;
     let run_audit = args.paranoid || policy.has_any_enabled_check();
     let audit_findings = if run_audit {
-        let effective_owners = policy::Policy::effective_list(
-            policy.trust.owners.as_ref(),
-            audit::builtin_trusted_owners(),
+        let mut findings = audit::run(
+            &scan.workflow_docs,
+            &scan.action_refs,
+            &scan.action_docs,
+            &policy.checks,
+            &policy.trust_lists(),
         );
-        let mut findings = audit::run(&scan.workflow_docs, &scan.action_refs, &policy.checks);
-        // Local composite actions aren't workflows, so run their `runs.steps`
-        // through the run-block checks separately.
-        findings.extend(audit::run_composite(&scan.action_docs, &policy.checks));
-        if !policy.checks.untrusted_sources.is_off() {
-            audit::check_untrusted_sources(
-                &scan.action_refs,
-                &mut findings,
-                policy.checks.untrusted_sources,
-                &effective_owners,
-            );
-        }
         if !policy.checks.oidc.is_off() && !args.no_oidc {
             let acceptances = load_oidc_acceptances(args, &policy, &canonical_dir);
             audit::oidc::run(
@@ -800,6 +791,7 @@ fn run_internal_verify(args: &cli::Args) -> Result<()> {
                     args.max_transitive_depth,
                     policy.checks.provenance.transitive,
                     policy.checks.provenance.hidden_execution,
+                    &policy.trust_lists(),
                 ));
             }
             findings

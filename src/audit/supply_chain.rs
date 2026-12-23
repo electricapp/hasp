@@ -3,25 +3,24 @@ use std::path::Path;
 use yaml_rust2::Yaml;
 
 use super::{
-    AuditFinding, Check, Severity, find_expressions, high_impact_secret_hints,
-    is_privileged_action, is_trusted_owner, key_env, key_jobs, key_name, key_steps, key_uses,
-    key_with, popular_actions,
+    AuditFinding, Check, Severity, TrustLists, find_expressions, key_env, key_jobs, key_name,
+    key_steps, key_uses, key_with, popular_actions,
 };
 
 // ─── Untrusted sources ───────────────────────────────────────────────────────
 
-pub(crate) fn check_untrusted_sources(
+pub(super) fn check_untrusted_sources(
     refs: &[crate::scanner::ActionRef],
     findings: &mut Vec<AuditFinding>,
     level: crate::policy::CheckLevel,
-    effective_owners: &[String],
+    trust: &TrustLists,
 ) {
     let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
     for r in refs {
         if !seen.insert((&r.owner, &r.repo)) {
             continue;
         }
-        if !super::is_trusted_owner_in(&r.owner, effective_owners) {
+        if !trust.is_trusted_owner(&r.owner) {
             findings.push(AuditFinding {
                 check: Check::UntrustedSources,
                 target: Some(format!("{}/{}", r.owner, r.repo)),
@@ -127,6 +126,7 @@ pub(super) fn check_secret_exposure(
     doc: &Yaml,
     findings: &mut Vec<AuditFinding>,
     level: crate::policy::CheckLevel,
+    trust: &TrustLists,
 ) {
     let Some(workflow_map) = doc.as_hash() else {
         return;
@@ -195,8 +195,7 @@ pub(super) fn check_secret_exposure(
                 .values()
                 .flat_map(|locations| locations.iter().cloned())
                 .collect();
-            let severity =
-                classify_secret_exposure(&action, &secret_names, is_trusted_owner(&action.owner));
+            let severity = classify_secret_exposure(&action, &secret_names, trust);
             let title = match severity {
                 Severity::Critical => {
                     format!(
@@ -237,11 +236,14 @@ pub(super) fn check_secret_exposure(
 pub(super) fn classify_secret_exposure(
     action: &ExternalActionUse,
     secret_names: &[String],
-    trusted_owner: bool,
+    trust: &TrustLists,
 ) -> Severity {
-    let high_impact_secret = secret_names.iter().any(|name| is_high_impact_secret(name));
+    let trusted_owner = trust.is_trusted_owner(&action.owner);
+    let high_impact_secret = secret_names
+        .iter()
+        .any(|name| trust.is_high_impact_secret(name));
     let privileged_action =
-        is_privileged_action(&action.owner, &action.repo, action.path.as_deref());
+        trust.is_privileged_action(&action.owner, &action.repo, action.path.as_deref());
 
     if !trusted_owner && (privileged_action || high_impact_secret) {
         Severity::Critical
@@ -250,13 +252,6 @@ pub(super) fn classify_secret_exposure(
     } else {
         Severity::Medium
     }
-}
-
-pub(super) fn is_high_impact_secret(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    high_impact_secret_hints()
-        .iter()
-        .any(|hint| upper.contains(hint))
 }
 
 pub(super) fn collect_named_credentials(
@@ -429,7 +424,9 @@ mod tests {
                 action_ref("action", "checkout"),
                 action_ref("actions", "checkout"),
             ],
+            &[],
             &crate::policy::CheckConfig::default(),
+            &crate::audit::TrustLists::builtin(),
         );
 
         assert!(findings.iter().any(|finding| {
@@ -444,7 +441,9 @@ mod tests {
         let findings = run(
             &[],
             &[action_ref("acti0nss", "checkout")],
+            &[],
             &crate::policy::CheckConfig::default(),
+            &super::super::TrustLists::builtin(),
         );
 
         assert!(findings.iter().any(|finding| {

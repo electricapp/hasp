@@ -121,20 +121,7 @@ fn audit_historical_content(content: &str, file: &Path, policy: &Policy) -> Vec<
     // Extract refs from the already-parsed doc to avoid re-parsing the file.
     let refs = scanner::extract_action_refs_from_doc(content, &doc, file);
     let doc_pair = vec![(file.to_path_buf(), doc)];
-    let mut findings = audit::run(&doc_pair, &refs, &policy.checks);
-    if !policy.checks.untrusted_sources.is_off() {
-        let owners = Policy::effective_list(
-            policy.trust.owners.as_ref(),
-            audit::builtin_trusted_owners(),
-        );
-        audit::check_untrusted_sources(
-            &refs,
-            &mut findings,
-            policy.checks.untrusted_sources,
-            &owners,
-        );
-    }
-    findings
+    audit::run(&doc_pair, &refs, &[], &policy.checks, &policy.trust_lists())
 }
 
 // ─── Report formatters ──────────────────────────────────────────────────────

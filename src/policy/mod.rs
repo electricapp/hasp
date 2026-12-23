@@ -4,7 +4,7 @@ use parse::{
     parse_trust_config,
 };
 
-use crate::audit::Check;
+use crate::audit::{Check, TrustLists};
 use crate::error::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use yaml_rust2::{Yaml, YamlLoader};
@@ -520,10 +520,7 @@ impl Policy {
     }
 
     /// Compute effective list by composing policy overrides with built-in values.
-    pub(crate) fn effective_list(
-        override_cfg: Option<&ListOverride>,
-        builtin: &[String],
-    ) -> Vec<String> {
+    fn effective_list(override_cfg: Option<&ListOverride>, builtin: &[String]) -> Vec<String> {
         override_cfg.map_or_else(
             || builtin.to_vec(),
             |lo| match lo.mode {
@@ -542,6 +539,22 @@ impl Policy {
                 ListMode::Replace => lo.list.iter().map(|s| s.to_lowercase()).collect(),
             },
         )
+    }
+
+    /// The built-in trust lists with this policy's `trust:` section applied.
+    pub(crate) fn trust_lists(&self) -> TrustLists {
+        let builtin = TrustLists::builtin();
+        TrustLists {
+            owners: Self::effective_list(self.trust.owners.as_ref(), &builtin.owners),
+            privileged_actions: Self::effective_list(
+                self.trust.privileged_actions.as_ref(),
+                &builtin.privileged_actions,
+            ),
+            high_impact_secrets: Self::effective_list(
+                self.trust.high_impact_secrets.as_ref(),
+                &builtin.high_impact_secrets,
+            ),
+        }
     }
 
     /// Merge CLI flags into the policy (most restrictive wins).
@@ -1399,7 +1412,7 @@ jobs:
       - uses: actions/checkout@v4
 ",
             );
-            let findings = audit::run(&docs, &[], &policy.checks);
+            let findings = audit::run(&docs, &[], &[], &policy.checks, &TrustLists::builtin());
             // Should find: missing permissions, persist-credentials
             assert!(
                 findings.iter().any(|f| f.title.contains("permissions")),
@@ -1439,7 +1452,7 @@ jobs:
       - uses: actions/checkout@v4
 ",
             );
-            let findings = audit::run(&docs, &[], &policy.checks);
+            let findings = audit::run(&docs, &[], &[], &policy.checks, &TrustLists::builtin());
             assert!(
                 !findings.iter().any(|f| f.title.contains("persist")),
                 "persist-credentials should be suppressed by off"
@@ -1470,7 +1483,7 @@ jobs:
       - uses: actions/checkout@v4
 ",
             );
-            let findings = audit::run(&docs, &[], &policy.checks);
+            let findings = audit::run(&docs, &[], &[], &policy.checks, &TrustLists::builtin());
             assert!(!findings.is_empty(), "should still produce findings");
             assert!(
                 findings.iter().all(|f| f.is_warning),
@@ -1498,7 +1511,7 @@ jobs:
       - uses: actions/checkout@v4
 ",
             );
-            let findings = audit::run(&docs, &[], &policy.checks);
+            let findings = audit::run(&docs, &[], &[], &policy.checks, &TrustLists::builtin());
             assert!(!findings.is_empty(), "should produce findings");
             assert!(
                 findings.iter().all(|f| !f.is_warning),
@@ -1540,11 +1553,12 @@ actions:
         #[test]
         fn untrusted_sources_off_suppresses_findings() {
             let refs = vec![action_ref("unknown-org", "sketchy-action")];
-            let builtin_owners = audit::builtin_trusted_owners();
+            let mut checks = CheckConfig::default();
             let mut findings = Vec::new();
 
             // With deny: should produce a finding
-            audit::check_untrusted_sources(&refs, &mut findings, CheckLevel::Deny, builtin_owners);
+            checks.untrusted_sources = CheckLevel::Deny;
+            findings.extend(audit::run(&[], &refs, &[], &checks, &TrustLists::builtin()));
             assert!(
                 !findings.is_empty(),
                 "deny should produce untrusted-sources findings"
@@ -1556,7 +1570,8 @@ actions:
 
             // With warn: should produce a warning finding
             findings.clear();
-            audit::check_untrusted_sources(&refs, &mut findings, CheckLevel::Warn, builtin_owners);
+            checks.untrusted_sources = CheckLevel::Warn;
+            findings.extend(audit::run(&[], &refs, &[], &checks, &TrustLists::builtin()));
             assert!(!findings.is_empty(), "warn should still produce findings");
             assert!(findings[0].is_warning, "warn findings should be warnings");
         }
@@ -1570,10 +1585,12 @@ actions:
             let findings = audit::run(
                 &[],
                 &refs,
+                &[],
                 &CheckConfig {
                     typosquatting: CheckLevel::Deny,
                     ..CheckConfig::default()
                 },
+                &TrustLists::builtin(),
             );
             assert!(
                 findings.iter().any(|f| f.title.contains("typosquatting")),
@@ -1584,10 +1601,12 @@ actions:
             let findings = audit::run(
                 &[],
                 &refs,
+                &[],
                 &CheckConfig {
                     typosquatting: CheckLevel::Off,
                     ..CheckConfig::default()
                 },
+                &TrustLists::builtin(),
             );
             assert!(
                 !findings.iter().any(|f| f.title.contains("typosquatting")),
@@ -1618,7 +1637,7 @@ jobs:
       - uses: actions/checkout@v4
 ",
             );
-            let mut findings = audit::run(&docs, &[], &policy.checks);
+            let mut findings = audit::run(&docs, &[], &[], &policy.checks, &TrustLists::builtin());
             let initial_count = findings.len();
             assert!(
                 findings.iter().any(|f| f.title.contains("persist")),
@@ -1661,10 +1680,12 @@ jobs:
             let findings = audit::run(
                 &docs,
                 &[],
+                &[],
                 &CheckConfig {
                     expression_injection: CheckLevel::Deny,
                     ..CheckConfig::default()
                 },
+                &TrustLists::builtin(),
             );
             let injection_findings: Vec<&AuditFinding> = findings
                 .iter()
@@ -1680,10 +1701,12 @@ jobs:
             let findings = audit::run(
                 &docs,
                 &[],
+                &[],
                 &CheckConfig {
                     expression_injection: CheckLevel::Warn,
                     ..CheckConfig::default()
                 },
+                &TrustLists::builtin(),
             );
             let injection_findings: Vec<&AuditFinding> = findings
                 .iter()
@@ -1696,10 +1719,12 @@ jobs:
             let findings = audit::run(
                 &docs,
                 &[],
+                &[],
                 &CheckConfig {
                     expression_injection: CheckLevel::Off,
                     ..CheckConfig::default()
                 },
+                &TrustLists::builtin(),
             );
             assert!(
                 !findings.iter().any(|f| f.title.contains("injection")),
@@ -1812,7 +1837,7 @@ jobs:
 ",
             );
 
-            let mut findings = audit::run(&docs, &[], &policy.checks);
+            let mut findings = audit::run(&docs, &[], &[], &policy.checks, &TrustLists::builtin());
 
             // secrets-inherit is off, so no finding for it
             assert!(

@@ -1,4 +1,4 @@
-use crate::audit::{self, AuditFinding, Check, Severity};
+use crate::audit::{AuditFinding, Check, Severity, TrustLists};
 use crate::scanner::RefKind;
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,6 +17,7 @@ pub(crate) fn scan_transitive_with_api(
     max_depth: u8,
     transitive_level: crate::policy::CheckLevel,
     hidden_execution_level: crate::policy::CheckLevel,
+    trust: &TrustLists,
 ) -> Vec<AuditFinding> {
     if transitive_level.is_off() && hidden_execution_level.is_off() {
         return Vec::new();
@@ -48,6 +49,7 @@ pub(crate) fn scan_transitive_with_api(
             findings: &mut findings,
             transitive_level,
             hidden_execution_level,
+            trust,
         };
         let action = TransitiveAction {
             owner: &result.action_ref.owner,
@@ -83,6 +85,7 @@ struct TransitiveScanContext<'a, A: Api + ?Sized> {
     findings: &'a mut Vec<AuditFinding>,
     transitive_level: crate::policy::CheckLevel,
     hidden_execution_level: crate::policy::CheckLevel,
+    trust: &'a TrustLists,
 }
 
 #[derive(Default)]
@@ -124,6 +127,7 @@ fn scan_transitive_recursive<A: Api + ?Sized>(
         &action_yml,
         ctx.root.file,
         ctx.hidden_execution_level,
+        ctx.trust,
     ) {
         ctx.findings.push(finding);
     }
@@ -171,6 +175,7 @@ fn build_hidden_execution_finding(
     action_yml: &str,
     file: &Path,
     level: crate::policy::CheckLevel,
+    trust: &TrustLists,
 ) -> Option<AuditFinding> {
     if level.is_off() {
         return None;
@@ -182,8 +187,8 @@ fn build_hidden_execution_finding(
 
     let target = format_action_target(action.owner, action.repo, action.path);
     let short_sha = &action.sha[..action.sha.len().min(12)];
-    let trusted_owner = audit::is_trusted_owner(action.owner);
-    let privileged_action = audit::is_privileged_action(action.owner, action.repo, action.path);
+    let trusted_owner = trust.is_trusted_owner(action.owner);
+    let privileged_action = trust.is_privileged_action(action.owner, action.repo, action.path);
     let high_risk_execution = (profile.has_post || profile.composite_run_steps > 0)
         && (!trusted_owner || privileged_action);
     let severity = if high_risk_execution {
@@ -521,6 +526,7 @@ runs:
             3,
             crate::policy::CheckLevel::Deny,
             crate::policy::CheckLevel::Deny,
+            &TrustLists::builtin(),
         );
         assert!(
             findings
@@ -557,6 +563,7 @@ runs:
             3,
             crate::policy::CheckLevel::Deny,
             crate::policy::CheckLevel::Deny,
+            &TrustLists::builtin(),
         );
         assert!(
             findings
