@@ -129,3 +129,36 @@ jobs:
     );
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn tree_names_what_it_could_not_include() {
+    let repo = make_git_repo("tree_skipped");
+    write_workflow(
+        &repo,
+        "ci.yml",
+        "on: push
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: evil/repo/my dir@main
+",
+    );
+    let o = run(
+        &repo,
+        &[
+            "tree",
+            "--dir",
+            ".github/workflows",
+            "--allow-unsandboxed",
+            "--no-verify",
+        ],
+    );
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        err.contains("not in the graph") && err.contains("evil/repo/my dir@main"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&repo);
+}

@@ -464,6 +464,15 @@ pub(crate) fn run_tree(args: &crate::cli::Args) -> crate::error::Result<()> {
         .canonicalize()
         .context("Cannot resolve workflow dir")?;
     let scan = crate::scanner::scan_directory(&canonical_dir)?;
+    for skipped in &scan.skipped_refs {
+        let note = format!(
+            "hasp tree: warning: not in the graph: {} `{}` ({})",
+            skipped.file.display(),
+            skipped.uses_str,
+            skipped.detail
+        );
+        eprintln!("{}", crate::output::line(&note));
+    }
 
     // Load policy from the repo root so a `.hasp.yml` at the top of the repo
     // is honored when --dir points at a subdirectory (matches launcher/diff).
