@@ -8,11 +8,15 @@
 use crate::audit::{self, AuditFinding, Severity};
 use crate::error::{Context, Result, bail};
 use crate::git_util;
+use crate::jsonout::quote;
+use crate::output::{md_code, say};
 use crate::policy::Policy;
 use crate::scanner;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplayFormat {
@@ -44,9 +48,10 @@ pub(crate) fn run(args: &crate::cli::Args) -> Result<()> {
     let since = args.replay_since.as_deref().unwrap_or("30d").to_string();
     let format = args.replay_format.unwrap_or(ReplayFormat::Terse);
 
-    if !is_sane_since(&since) {
-        bail!("Invalid --since `{since}`: expected 30d, 2w, 6h, etc.");
-    }
+    let git_since = git_since(&since).context(format!(
+        "Invalid --since `{since}`: expected a number and a unit (6h, 30d, 2w, 3 months, 1y) \
+         or a date (2026-01-31)"
+    ))?;
 
     let canonical_dir = args
         .dir
@@ -58,42 +63,36 @@ pub(crate) fn run(args: &crate::cli::Args) -> Result<()> {
         .context("workflow directory is outside the git repo")?
         .to_path_buf();
 
-    let commits = git_log_commits(&repo_root, &since, &relative_dir)?;
-    if commits.is_empty() {
+    let states = changed_workflow_states(&repo_root, &git_since, &relative_dir)?;
+    if states.is_empty() {
         println!("hasp replay: no workflow changes in the last {since}");
         return Ok(());
     }
 
     let policy = Policy::load(&repo_root)?.unwrap_or_default();
 
-    // Walk each historical commit, audit each changed workflow, accumulate.
     let mut hits: Vec<HistoricalHit> = Vec::new();
     let mut total_audited = 0_usize;
-    for commit in &commits {
-        let changed = git_show_changed_workflow_files(&repo_root, &commit.sha, &relative_dir)?;
-        for rel_path in changed {
-            let content = match git_show_file(&repo_root, &commit.sha, &rel_path) {
-                Ok(Some(c)) => c,
-                Ok(None) => continue, // deleted in this commit
-                Err(e) => {
-                    eprintln!(
-                        "hasp replay: skipping {rel}@{sha}: {e}",
-                        rel = rel_path.display(),
-                        sha = &commit.sha[..12.min(commit.sha.len())]
-                    );
-                    continue;
-                }
-            };
-            total_audited += 1;
-            let findings = audit_historical_content(&content, &rel_path, &policy);
-            if !findings.is_empty() {
-                hits.push(HistoricalHit {
-                    sha: commit.sha.clone(),
-                    date: commit.date.clone(),
-                    file: rel_path,
-                    findings,
-                });
-            }
+    let mut blobs = BlobReader::spawn(&repo_root)?;
+    for state in states {
+        let content = blobs.read(&state.sha, &state.file)?;
+        // Broken YAML is common in history and GitHub never ran it, so it is
+        // reported but does not fail the replay.
+        let Some(findings) = audit_historical_content(&content, &state.file, &policy) else {
+            eprintln!(
+                "hasp replay: {} could not be parsed, not audited",
+                crate::output::line(&format!("{}@{}", state.file.display(), short(&state.sha)))
+            );
+            continue;
+        };
+        total_audited += 1;
+        if !findings.is_empty() {
+            hits.push(HistoricalHit {
+                sha: state.sha,
+                date: state.date,
+                file: state.file,
+                findings,
+            });
         }
     }
 
@@ -108,20 +107,25 @@ pub(crate) fn run(args: &crate::cli::Args) -> Result<()> {
     Ok(())
 }
 
-fn audit_historical_content(content: &str, file: &Path, policy: &Policy) -> Vec<AuditFinding> {
-    // Parse the historical YAML content. We only have a single file at a
-    // single revision, so reuse extract_action_refs_from_content + run the
-    // static audits against its parsed form.
-    let Ok(docs) = scanner::load_yaml_guarded(content) else {
-        return Vec::new();
-    };
-    let Some(doc) = docs.into_iter().next() else {
-        return Vec::new();
+/// Audit one file at one revision, or `None` if it is not parseable YAML.
+fn audit_historical_content(
+    content: &str,
+    file: &Path,
+    policy: &Policy,
+) -> Option<Vec<AuditFinding>> {
+    let doc = scanner::load_yaml_guarded(content).ok()?.into_iter().next();
+    let Some(doc) = doc else {
+        return Some(Vec::new()); // empty file
     };
     // Extract refs from the already-parsed doc to avoid re-parsing the file.
     let refs = scanner::extract_action_refs_from_doc(content, &doc, file);
-    let doc_pair = vec![(file.to_path_buf(), doc)];
-    audit::run(&doc_pair, &refs, &[], &policy.checks, &policy.trust_lists())
+    let docs = [(file.to_path_buf(), doc)];
+    let trust = policy.trust_lists();
+    Some(audit::run(&docs, &refs, &[], &policy.checks, &trust))
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
 }
 
 // ─── Report formatters ──────────────────────────────────────────────────────
@@ -148,11 +152,16 @@ fn print_terse(since: &str, hits: &[HistoricalHit], total_audited: usize) {
         hits.len()
     );
     for hit in hits {
-        let short = &hit.sha[..12.min(hit.sha.len())];
-        println!("\n  [{}]  {}  ({short})", hit.date, hit.file.display());
+        println!();
+        say!(
+            "  [{}]  {}  ({})",
+            hit.date,
+            hit.file.display(),
+            short(&hit.sha)
+        );
         for f in &hit.findings {
             let marker = if f.is_warning { "warn" } else { "deny" };
-            println!("    [{}] [{marker}] {}", f.severity, f.title);
+            say!("    [{}] [{marker}] {}", f.severity, f.title);
         }
     }
 }
@@ -171,13 +180,12 @@ fn print_markdown(since: &str, hits: &[HistoricalHit], total_audited: usize) {
     );
     let grouped = group_by_file(hits);
     for (file, file_hits) in grouped {
-        println!("### `{}`\n", file.display());
+        println!("### {}\n", md_code(&file.display().to_string()));
         for hit in file_hits {
-            let short = &hit.sha[..12.min(hit.sha.len())];
-            println!("- **{}** ({short}):", hit.date);
+            println!("- **{}** ({}):", hit.date, short(&hit.sha));
             for f in &hit.findings {
                 let marker = if f.is_warning { "warn" } else { "**deny**" };
-                println!("  - [{}] [{marker}] {}", f.severity, md_escape(&f.title));
+                println!("  - [{}] [{marker}] {}", f.severity, md_code(&f.title));
             }
         }
         println!();
@@ -185,32 +193,30 @@ fn print_markdown(since: &str, hits: &[HistoricalHit], total_audited: usize) {
 }
 
 fn print_json(since: &str, hits: &[HistoricalHit], total_audited: usize) {
-    let mut out = String::from("{");
-    let _ = write!(out, r#""since":"{}","#, escape_json(since));
-    let _ = write!(out, r#""total_audited":{total_audited},"#);
-    out.push_str(r#""hits":["#);
+    let mut out = format!(
+        r#"{{"since":{},"total_audited":{total_audited},"hits":["#,
+        quote(since)
+    );
     for (i, hit) in hits.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push('{');
-        let _ = write!(out, r#""sha":"{}","#, escape_json(&hit.sha));
-        let _ = write!(out, r#""date":"{}","#, escape_json(&hit.date));
         let _ = write!(
             out,
-            r#""file":"{}","#,
-            escape_json(&hit.file.to_string_lossy())
+            r#"{{"sha":{},"date":{},"file":{},"findings":["#,
+            quote(&hit.sha),
+            quote(&hit.date),
+            quote(&hit.file.to_string_lossy())
         );
-        out.push_str(r#""findings":["#);
         for (j, f) in hit.findings.iter().enumerate() {
             if j > 0 {
                 out.push(',');
             }
             let _ = write!(
                 out,
-                r#"{{"severity":"{}","title":"{}","is_warning":{}}}"#,
-                f.severity,
-                escape_json(&f.title),
+                r#"{{"severity":{},"title":{},"is_warning":{}}}"#,
+                quote(&f.severity.to_string()),
+                quote(&f.title),
                 f.is_warning
             );
         }
@@ -244,49 +250,41 @@ fn group_by_file(hits: &[HistoricalHit]) -> BTreeMap<&Path, Vec<&HistoricalHit>>
     grouped
 }
 
-fn md_escape(s: &str) -> String {
-    s.replace('|', r"\|").replace('\n', " ")
-}
-
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 // ─── git helpers ────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
-struct CommitRecord {
+/// A workflow file as it was after one commit.
+#[derive(Debug, PartialEq, Eq)]
+struct HistoricalState {
     sha: String,
     date: String,
+    file: PathBuf,
 }
 
-fn git_log_commits(
+/// Every workflow file added or changed by a commit in the window, newest first.
+fn changed_workflow_states(
     repo_root: &Path,
-    since: &str,
+    git_since: &str,
     relative_dir: &Path,
-) -> Result<Vec<CommitRecord>> {
+) -> Result<Vec<HistoricalState>> {
     let out = git_util::git_cmd()
         .args([
+            // Show what the first commit added, whatever the user's config says.
+            "-c",
+            "log.showRoot=true",
             "log",
-            &format!("--since={since}"),
-            "--format=%H\t%aI",
+            &format!("--since={git_since}"),
+            // \x01 marks a header; everything else is a path.
+            "--format=%x01%H%x09%aI",
+            "--name-only",
+            "-z",
+            // Merges list no files by default, which would hide a workflow that
+            // arrived through one.
+            "-m",
+            // A deleted file has no content to audit.
+            "--diff-filter=d",
             "--",
-            relative_dir.to_string_lossy().as_ref(),
         ])
+        .arg(relative_dir)
         .current_dir(repo_root)
         .output()
         .context("Failed to run `git log`")?;
@@ -297,111 +295,134 @@ fn git_log_commits(
         );
     }
     let text = String::from_utf8(out.stdout).context("git log output was not UTF-8")?;
-    let mut commits = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.splitn(2, '\t');
-        let Some(sha) = parts.next() else { continue };
-        let Some(date) = parts.next() else { continue };
-        if sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
-            commits.push(CommitRecord {
+    parse_log(&text)
+}
+
+fn parse_log(text: &str) -> Result<Vec<HistoricalState>> {
+    let mut states: Vec<HistoricalState> = Vec::new();
+    let mut header: Option<(&str, &str)> = None;
+    for token in text.split('\0').map(|t| t.trim_start_matches('\n')) {
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(line) = token.strip_prefix('\u{1}') {
+            let (sha, date) = line
+                .split_once('\t')
+                .filter(|(sha, _)| git_util::is_full_oid(sha))
+                .context("Unexpected `git log` output")?;
+            header = Some((sha, date));
+            continue;
+        }
+        let (sha, date) = header.context("Unexpected `git log` output")?;
+        let file = PathBuf::from(token);
+        let is_yaml = file
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"));
+        // -m lists a merge once per parent, so a file can repeat.
+        let seen = states
+            .iter()
+            .rev()
+            .take_while(|s| s.sha == sha)
+            .any(|s| s.file == file);
+        if is_yaml && !seen {
+            states.push(HistoricalState {
                 sha: sha.to_string(),
                 date: date.to_string(),
+                file,
             });
         }
     }
-    Ok(commits)
+    Ok(states)
 }
 
-fn git_show_changed_workflow_files(
-    repo_root: &Path,
-    sha: &str,
-    relative_dir: &Path,
-) -> Result<Vec<PathBuf>> {
-    let out = git_util::git_cmd()
-        .args([
-            "diff-tree",
-            "--no-commit-id",
-            "--name-only",
-            "-r",
-            // --root: the initial commit has no parent, so without this it
-            //   reports zero changed files and a workflow introduced in the
-            //   repo's first commit would never be replayed.
-            // -m: expand merge commits (which otherwise show no changes), so a
-            //   workflow introduced via a merge is audited too.
-            "--root",
-            "-m",
-            sha,
-            "--",
-            relative_dir.to_string_lossy().as_ref(),
-        ])
-        .current_dir(repo_root)
-        .output()
-        .context("Failed to run `git diff-tree --name-only`")?;
-    if !out.status.success() {
-        bail!(
-            "`git diff-tree` failed for {sha}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let text = String::from_utf8(out.stdout).context("git diff-tree output was not UTF-8")?;
-    let mut files = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let p = PathBuf::from(line);
-        let ext = p.extension().and_then(|e| e.to_str());
-        // -m can list the same file once per parent on a merge; dedup.
-        if matches!(ext, Some("yml" | "yaml")) && !files.contains(&p) {
-            files.push(p);
-        }
-    }
-    Ok(files)
+/// One long-lived `git cat-file --batch`, instead of a process per file.
+struct BlobReader {
+    child: Child,
+    requests: ChildStdin,
+    replies: BufReader<ChildStdout>,
 }
 
-fn git_show_file(repo_root: &Path, sha: &str, rel_path: &Path) -> Result<Option<String>> {
-    let git_path = format!("{sha}:{}", rel_path.display());
-    let out = git_util::git_cmd()
-        .args(["show", &git_path])
-        .current_dir(repo_root)
-        .output()
-        .context("Failed to run `git show <sha>:<path>`")?;
-    if !out.status.success() {
-        // Distinguish a legitimately-absent path (the file didn't exist at this
-        // commit) from a real git failure (corrupt/missing object, etc.). The
-        // former is a normal `continue`; the latter must be surfaced, not
-        // silently treated as "deleted" and skipped — otherwise a deny-level
-        // historical state could be missed and `hasp replay` exit 0.
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("does not exist in")
-            || stderr.contains("exists on disk, but not in")
-            || stderr.contains("path does not exist")
-        {
-            return Ok(None);
-        }
-        bail!("`git show {git_path}` failed: {}", stderr.trim());
+impl BlobReader {
+    fn spawn(repo_root: &Path) -> Result<Self> {
+        let mut child = git_util::git_cmd()
+            .args(["cat-file", "--batch"])
+            .current_dir(repo_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("Failed to run `git cat-file --batch`")?;
+        let requests = child.stdin.take().context("git cat-file has no stdin")?;
+        let replies = child.stdout.take().context("git cat-file has no stdout")?;
+        Ok(Self {
+            child,
+            requests,
+            replies: BufReader::new(replies),
+        })
     }
-    let text = String::from_utf8(out.stdout).context(format!(
-        "file content was not UTF-8: {}",
-        rel_path.display()
-    ))?;
-    Ok(Some(text))
+
+    fn read(&mut self, sha: &str, file: &Path) -> Result<String> {
+        let object = format!("{sha}:{}", file.display());
+        // Requests are newline-delimited, so such a name can't be asked for.
+        if object.contains('\n') {
+            bail!("Cannot audit a file with a line break in its name: {object:?}");
+        }
+        writeln!(self.requests, "{object}").context("Failed to query `git cat-file`")?;
+
+        let mut header = String::new();
+        self.replies
+            .read_line(&mut header)
+            .context("Failed to read from `git cat-file`")?;
+        let size: usize = header
+            .trim_end()
+            .rsplit_once(" blob ")
+            .and_then(|(_, size)| size.parse().ok())
+            .context(format!(
+                "git could not read {object}: {}",
+                header.trim_end()
+            ))?;
+        let mut content = vec![0; size + 1]; // and the newline that ends it
+        self.replies
+            .read_exact(&mut content)
+            .context("Failed to read from `git cat-file`")?;
+        content.truncate(size);
+        Ok(String::from_utf8_lossy(&content).into_owned())
+    }
 }
 
-fn is_sane_since(s: &str) -> bool {
-    // Accept values git understands: 30d, 2w, 6h, 1month, "yesterday", etc.
-    // Conservative filter: must be short and contain no shell metacharacters.
-    !s.is_empty()
-        && s.len() <= 64
-        && !s.contains('\0')
-        && !s.contains('\\')
-        && !s.contains('"')
-        && !s.contains('\'')
-        && !s.contains('`')
-        && !s.contains('$')
-        && !s.contains('\n')
-        && !s.contains('\r')
+impl Drop for BlobReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `--since` in words git understands, or `None` if it isn't a time.
+///
+/// git never rejects a date: it reads `30d` as "the 30th" and anything it can't
+/// parse as "now", so an unrecognised value would replay the wrong window.
+fn git_since(since: &str) -> Option<String> {
+    if since == "yesterday" || is_iso_date(since) {
+        return Some(since.to_string());
+    }
+    let digits = since.bytes().take_while(u8::is_ascii_digit).count();
+    let count: u32 = since[..digits].parse().ok()?;
+    let unit = match since[digits..].trim_start_matches([' ', '.']) {
+        "h" | "hour" | "hours" => "hours",
+        "d" | "day" | "days" => "days",
+        "w" | "week" | "weeks" => "weeks",
+        "month" | "months" => "months",
+        "y" | "year" | "years" => "years",
+        _ => return None,
+    };
+    Some(format!("{count}.{unit}.ago"))
+}
+
+fn is_iso_date(s: &str) -> bool {
+    s.len() == 10
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
@@ -423,14 +444,46 @@ mod tests {
     }
 
     #[test]
-    fn since_filter_rejects_shell_metacharacters() {
-        assert!(is_sane_since("30d"));
-        assert!(is_sane_since("2w"));
-        assert!(is_sane_since("yesterday"));
-        assert!(!is_sane_since(""));
-        assert!(!is_sane_since("30d$(rm -rf)"));
-        assert!(!is_sane_since("30d`echo evil`"));
-        assert!(!is_sane_since("30d\nfoo"));
+    fn since_is_translated_into_git_terms() {
+        for (input, expected) in [
+            ("30d", "30.days.ago"),
+            ("2w", "2.weeks.ago"),
+            ("6h", "6.hours.ago"),
+            ("1year", "1.years.ago"),
+            ("3 months", "3.months.ago"),
+            ("2.weeks", "2.weeks.ago"),
+            ("yesterday", "yesterday"),
+            ("2026-01-31", "2026-01-31"),
+        ] {
+            assert_eq!(git_since(input).as_deref(), Some(expected), "{input}");
+        }
+        for bad in [
+            "",
+            "d",
+            "30",
+            "30x",
+            "5m",
+            "soon",
+            "30d;ls",
+            "2026/01/31",
+            "-1d",
+        ] {
+            assert_eq!(git_since(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn log_parsing_keeps_unusual_names_and_drops_repeats() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(64);
+        let log = format!(
+            "\u{1}{a}\tD1\0\nw/d\u{e9}ploy.yml\0w/x.txt\0\u{1}{b}\tD2\0\nw/m.YAML\0\u{1}{b}\tD2\0\nw/m.YAML\0"
+        );
+        let states = parse_log(&log).unwrap();
+        let files: Vec<_> = states.iter().map(|s| s.file.to_str().unwrap()).collect();
+        assert_eq!(files, ["w/d\u{e9}ploy.yml", "w/m.YAML"]);
+        assert_eq!(states[1].sha, b);
+        assert!(parse_log("stray\0").is_err(), "a path needs a commit");
     }
 
     #[test]
@@ -447,7 +500,7 @@ jobs:
       - run: echo ${{ github.event.pull_request.title }}
 ";
         let policy = Policy::default();
-        let findings = audit_historical_content(yaml, &PathBuf::from("ci.yml"), &policy);
+        let findings = audit_historical_content(yaml, &PathBuf::from("ci.yml"), &policy).unwrap();
         assert!(
             findings.iter().any(|f| f.title.contains("injection")),
             "expected injection finding, got: {findings:?}"
@@ -468,7 +521,7 @@ jobs:
       - run: echo hi
 ";
         let policy = Policy::default();
-        let findings = audit_historical_content(yaml, &PathBuf::from("ci.yml"), &policy);
+        let findings = audit_historical_content(yaml, &PathBuf::from("ci.yml"), &policy).unwrap();
         // `ci.yml` as a synthetic path has no pinned uses:, so typosquat/etc
         // shouldn't fire; check that no CRIT/HIGH findings are produced.
         assert!(

@@ -182,3 +182,52 @@ jobs:
     assert!(out.contains(r#""total_audited":"#));
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn replay_window_is_relative_and_covers_unusual_names() {
+    let repo = make_git_repo("replay_window");
+    let injection = "on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo ${{ github.event.issue.title }}\n";
+    write_workflow(&repo, "ci.yml", injection);
+    write_workflow(&repo, "d\u{e9}ploy.yml", injection);
+    git(&repo, &["add", "-A"]);
+    let when = std::time::SystemTime::now() - std::time::Duration::from_hours(72);
+    let secs = when
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let commit = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "old",
+        ])
+        .env("GIT_AUTHOR_DATE", format!("{secs} +0000"))
+        .env("GIT_COMMITTER_DATE", format!("{secs} +0000"))
+        .status()
+        .unwrap();
+    assert!(commit.success(), "commit failed");
+
+    let replay = |since: &str| {
+        let o = run(
+            &repo,
+            &["replay", "--since", since, "--dir", ".github/workflows"],
+        );
+        (o.status.code(), stdout(&o))
+    };
+    for inside in ["30d", "1w", "4 days"] {
+        let (code, out) = replay(inside);
+        assert!(out.contains("scanned 2 historical"), "{inside}:\n{out}");
+        assert_eq!(code, Some(1), "{inside}");
+    }
+    for outside in ["6h", "2d"] {
+        let (code, out) = replay(outside);
+        assert!(out.contains("no workflow changes"), "{outside}:\n{out}");
+        assert_eq!(code, Some(0), "{outside}");
+    }
+    assert_eq!(replay("soon").0, Some(2), "an unknown window is an error");
+}

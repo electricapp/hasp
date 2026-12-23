@@ -14,8 +14,14 @@
 use crate::audit::{AuditFinding, Severity};
 use crate::error::{Context, Result, bail};
 use crate::git_util;
+use crate::ipc::ScanPayload;
+use crate::jsonout::quote;
+use crate::output::{md_code, md_code_cell, md_fenced, say};
+use crate::policy::{PinPolicy, Policy};
+use crate::scanner::RefKind;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -37,11 +43,35 @@ impl DiffFormat {
     }
 }
 
+/// One reported problem. Covers what the main scan fails on besides audit
+/// findings, so that un-pinning an action shows up as new. The scan root is
+/// already stripped, so equal problems in base and head compare equal.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Entry {
+    file: PathBuf,
+    severity: Severity,
+    title: String,
+    detail: String,
+    is_warning: bool,
+}
+
+impl From<AuditFinding> for Entry {
+    fn from(f: AuditFinding) -> Self {
+        Self {
+            file: f.file,
+            severity: f.severity,
+            title: f.title,
+            detail: f.detail,
+            is_warning: f.is_warning,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct DeltaReport {
     base: String,
-    new: Vec<AuditFinding>,
-    fixed: Vec<AuditFinding>,
+    new: Vec<Entry>,
+    fixed: Vec<Entry>,
     unchanged_count: usize,
 }
 
@@ -113,24 +143,21 @@ pub(crate) fn run(args: &crate::cli::Args) -> Result<()> {
     let exe = std::env::current_exe().context("Cannot resolve current executable path")?;
 
     // HEAD scan in a sandboxed --internal-scan subprocess.
-    let mut head_findings = run_internal_scan(&exe, &canonical_dir, args)?.audit_findings;
-    strip_scan_root(&mut head_findings, &canonical_dir);
+    let head_entries = scan_entries(&exe, &canonical_dir, &repo_root, args)?;
 
     // Base scan in a second sandboxed subprocess against the temp worktree.
     install_signal_cleanup_once();
     let worktree = BaseWorktree::create(&repo_root, &base_sha)?;
     register_cleanup_path(worktree.path(), &worktree.parent, &repo_root);
     let base_dir = worktree.path().join(&relative_dir);
-    let base_findings = if base_dir.is_dir() {
-        let mut findings = run_internal_scan(&exe, &base_dir, args)?.audit_findings;
-        strip_scan_root(&mut findings, &base_dir);
-        findings
+    let base_entries = if base_dir.is_dir() {
+        scan_entries(&exe, &base_dir, worktree.path(), args)?
     } else {
-        // Base didn't have the workflow dir at all. All head findings are new.
+        // Base didn't have the workflow dir at all. All head entries are new.
         Vec::new()
     };
 
-    let delta = compute_delta(&base, &base_findings, &head_findings);
+    let delta = compute_delta(&base, &base_entries, &head_entries);
     emit(&delta, format);
 
     // Drop tears the worktree down; clear after — cleanup is idempotent.
@@ -147,37 +174,92 @@ pub(crate) fn run(args: &crate::cli::Args) -> Result<()> {
 fn emit(delta: &DeltaReport, format: DiffFormat) {
     match format {
         DiffFormat::Terse => print_terse(delta),
-        DiffFormat::Markdown => print_markdown(delta),
-        DiffFormat::Json => print_json(delta),
+        DiffFormat::Markdown => print!("{}", render_markdown(delta)),
+        DiffFormat::Json => println!("{}", render_json(delta)),
     }
 }
 
-/// Strip the (canonicalized) scan-root prefix from every place a path can
-/// hide in a finding — `file`, plus the user-facing `title` / `detail` strings
-/// because some audits (`cross_workflow`, `oidc`) embed `path.display()`
-/// directly. Without this rewrite, base and head scans running under different
-/// worktree paths produce non-matching `FindingKey` for the same logical issue,
-/// and every persistent finding shows up as both `new` and `fixed`.
-fn strip_scan_root(findings: &mut [AuditFinding], scan_root: &Path) {
-    let canonical_root = scan_root
-        .canonicalize()
-        .unwrap_or_else(|_| scan_root.to_path_buf());
-    let mut prefix = canonical_root.to_string_lossy().into_owned();
+/// Scan `dir` and list everything the main scan would report about it.
+fn scan_entries(
+    exe: &Path,
+    dir: &Path,
+    repo_root: &Path,
+    args: &crate::cli::Args,
+) -> Result<Vec<Entry>> {
+    let payload = run_internal_scan(exe, dir, args)?;
+    let (policy, _) = Policy::resolve(args, dir)?;
+    let mut entries = entries_from(payload, &policy);
+    // The scan root first: it is inside the repository root. Trust-policy
+    // files usually live outside it.
+    for root in [dir, repo_root] {
+        strip_root(&mut entries, root);
+    }
+    Ok(entries)
+}
+
+fn entries_from(payload: ScanPayload, policy: &Policy) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = payload
+        .audit_findings
+        .into_iter()
+        .map(Entry::from)
+        .collect();
+    for r in payload.action_refs {
+        let pin = policy
+            .resolve_for_action(&r.owner, &r.repo, r.path.as_deref())
+            .pin;
+        if r.ref_kind == RefKind::FullSha || pin == PinPolicy::Off {
+            continue;
+        }
+        entries.push(Entry {
+            title: format!("Unpinned action `{}@{}`", r.target(), r.ref_str),
+            detail: "The ref is mutable: whoever controls that repository can change what it \
+                     runs. Pin it to a full commit SHA."
+                .to_string(),
+            file: r.file,
+            severity: Severity::High,
+            is_warning: pin == PinPolicy::Warn,
+        });
+    }
+    for c in payload.container_refs {
+        if !c.is_pinned() {
+            entries.push(Entry {
+                title: format!("Unpinned container image `{}`", c.image),
+                detail: "The tag is mutable. Pin the image with @sha256:<digest>.".to_string(),
+                file: c.file,
+                severity: Severity::Medium,
+                is_warning: true,
+            });
+        }
+    }
+    for s in payload.skipped_refs {
+        entries.push(Entry {
+            title: format!("Unauditable reference `{}`", s.uses_str),
+            detail: s.detail,
+            file: s.file,
+            severity: Severity::High,
+            is_warning: false,
+        });
+    }
+    entries
+}
+
+/// Strip `root` from every place a path can appear: `file`, and `title` and
+/// `detail`, where some audits embed one. Base and head are scanned under
+/// different roots, so otherwise a persistent problem would count as both new
+/// and fixed.
+fn strip_root(entries: &mut [Entry], root: &Path) {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut prefix = root.to_string_lossy().into_owned();
     if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
         prefix.push(std::path::MAIN_SEPARATOR);
     }
-    let strip_text = prefix.len() > 1;
-    for f in findings {
-        if let Ok(rel) = f.file.strip_prefix(&canonical_root) {
-            f.file = rel.to_path_buf();
+    for entry in entries {
+        if let Ok(rel) = entry.file.strip_prefix(&root) {
+            entry.file = rel.to_path_buf();
         }
-        if strip_text {
-            if f.title.contains(&prefix) {
-                f.title = f.title.replace(&prefix, "");
-            }
-            if f.detail.contains(&prefix) {
-                f.detail = f.detail.replace(&prefix, "");
-            }
+        if prefix.len() > 1 {
+            entry.title = entry.title.replace(&prefix, "");
+            entry.detail = entry.detail.replace(&prefix, "");
         }
     }
 }
@@ -202,47 +284,12 @@ fn worktree_is_clean(dir: &Path) -> bool {
     output.status.success() && output.stdout.is_empty()
 }
 
-fn compute_delta(
-    base_ref: &str,
-    base_findings: &[AuditFinding],
-    head_findings: &[AuditFinding],
-) -> DeltaReport {
-    // Multiset diff: identical findings can legitimately recur (e.g. two
-    // unnamed steps with the same injectable expression produce byte-identical
-    // findings). Set semantics would fold a newly-added duplicate into
-    // "unchanged" and never flag it — a fail-open in PR-gating. Count instead.
-    let mut base_remaining: HashMap<FindingKey<'_>, usize> = HashMap::new();
-    for f in base_findings {
-        *base_remaining.entry(FindingKey::from(f)).or_default() += 1;
-    }
-
-    let mut new = Vec::new();
-    let mut unchanged_count = 0_usize;
-    for f in head_findings {
-        match base_remaining.get_mut(&FindingKey::from(f)) {
-            Some(remaining) if *remaining > 0 => {
-                *remaining -= 1;
-                unchanged_count += 1;
-            }
-            _ => new.push(f.clone()),
-        }
-    }
-
-    let mut head_remaining: HashMap<FindingKey<'_>, usize> = HashMap::new();
-    for f in head_findings {
-        *head_remaining.entry(FindingKey::from(f)).or_default() += 1;
-    }
-
-    let mut fixed = Vec::new();
-    for f in base_findings {
-        match head_remaining.get_mut(&FindingKey::from(f)) {
-            Some(remaining) if *remaining > 0 => *remaining -= 1,
-            _ => fixed.push(f.clone()),
-        }
-    }
-
-    new.sort_by_key(|f| f.severity);
-    fixed.sort_by_key(|f| f.severity);
+fn compute_delta(base_ref: &str, base: &[Entry], head: &[Entry]) -> DeltaReport {
+    let mut new = subtract(head, base);
+    let mut fixed = subtract(base, head);
+    let unchanged_count = head.len() - new.len();
+    new.sort_by_key(|e| e.severity);
+    fixed.sort_by_key(|e| e.severity);
 
     DeltaReport {
         base: base_ref.to_string(),
@@ -252,25 +299,24 @@ fn compute_delta(
     }
 }
 
-#[derive(Debug, Hash, PartialEq, Eq)]
-struct FindingKey<'a> {
-    file: &'a Path,
-    severity: Severity,
-    title: &'a str,
-    detail: &'a str,
-    is_warning: bool,
-}
-
-impl<'a> From<&'a AuditFinding> for FindingKey<'a> {
-    fn from(f: &'a AuditFinding) -> Self {
-        Self {
-            file: &f.file,
-            severity: f.severity,
-            title: &f.title,
-            detail: &f.detail,
-            is_warning: f.is_warning,
-        }
+/// The entries of `a` that are not in `b`, counting repeats: two unnamed steps
+/// with the same problem are identical entries, and adding a second one must
+/// still count as new.
+fn subtract(a: &[Entry], b: &[Entry]) -> Vec<Entry> {
+    let mut remaining: HashMap<&Entry, usize> = HashMap::new();
+    for entry in b {
+        *remaining.entry(entry).or_default() += 1;
     }
+    a.iter()
+        .filter(|entry| match remaining.get_mut(entry) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                false
+            }
+            _ => true,
+        })
+        .cloned()
+        .collect()
 }
 
 // ─── Output formatters ──────────────────────────────────────────────────────
@@ -287,7 +333,7 @@ fn print_terse(delta: &DeltaReport) {
     if !delta.new.is_empty() {
         println!("\nNew findings: {}", delta.new.len());
         for f in &delta.new {
-            println!(
+            say!(
                 "  [{}] {:<4}  {}",
                 f.severity,
                 status_marker(f.is_warning),
@@ -298,7 +344,7 @@ fn print_terse(delta: &DeltaReport) {
     if !delta.fixed.is_empty() {
         println!("\nFixed findings: {}", delta.fixed.len());
         for f in &delta.fixed {
-            println!("  [{}] {:<4}  {}", f.severity, "fix", f.title);
+            say!("  [{}] {:<4}  {}", f.severity, "fix", f.title);
         }
     }
     println!("\nUnchanged: {}", delta.unchanged_count);
@@ -308,11 +354,9 @@ const fn status_marker(is_warning: bool) -> &'static str {
     if is_warning { "warn" } else { "deny" }
 }
 
-fn print_markdown(delta: &DeltaReport) {
-    // Buffer the whole report and emit in one write so partial reports
-    // can't end up interleaved with anything else on stdout.
-    let mut out = String::new();
-    let _ = writeln!(out, "## hasp audit delta vs `{}`\n", md_inline(&delta.base));
+/// For a PR comment, so every quoted value goes into a code span or block.
+fn render_markdown(delta: &DeltaReport) -> String {
+    let mut out = format!("## hasp audit delta vs {}\n\n", md_code(&delta.base));
 
     if delta.new.is_empty() && delta.fixed.is_empty() {
         let _ = writeln!(
@@ -320,8 +364,7 @@ fn print_markdown(delta: &DeltaReport) {
             "_No changes in audit findings ({} unchanged)._\n",
             delta.unchanged_count
         );
-        print!("{out}");
-        return;
+        return out;
     }
 
     if !delta.new.is_empty() {
@@ -333,22 +376,17 @@ fn print_markdown(delta: &DeltaReport) {
                 out,
                 "| {} | {} | {} | {} |",
                 f.severity,
-                md_inline(&f.title),
+                md_code_cell(&f.title),
                 md_code_cell(&f.file.display().to_string()),
                 if f.is_warning { "warn" } else { "**deny**" }
             );
         }
-        out.push('\n');
-        // Code-fence the detail block instead of raw HTML <details> so
-        // attacker-controlled YAML strings can't break out of the wrapper.
-        out.push_str("```text\n");
-        for f in &delta.new {
-            let _ = writeln!(out, "[{}] {}", f.severity, f.title);
-            let detail = sanitize_for_codeblock(&f.detail);
-            let _ = writeln!(out, "  {detail}");
-            out.push('\n');
-        }
-        out.push_str("```\n\n");
+        let details: Vec<String> = delta
+            .new
+            .iter()
+            .map(|f| format!("[{}] {}\n  {}", f.severity, f.title, f.detail))
+            .collect();
+        let _ = writeln!(out, "\n{}", md_fenced(&details.join("\n\n")));
     }
 
     if !delta.fixed.is_empty() {
@@ -360,7 +398,7 @@ fn print_markdown(delta: &DeltaReport) {
                 out,
                 "| {} | {} | {} |",
                 f.severity,
-                md_inline(&f.title),
+                md_code_cell(&f.title),
                 md_code_cell(&f.file.display().to_string())
             );
         }
@@ -368,134 +406,39 @@ fn print_markdown(delta: &DeltaReport) {
     }
 
     let _ = writeln!(out, "_{} unchanged finding(s)._\n", delta.unchanged_count);
-    print!("{out}");
-}
-
-/// Escape a string for use inside a markdown table cell (i.e. inline text).
-/// Newlines collapse to spaces (tables can't span rows); table separators
-/// and the characters that drive markdown/HTML interpretation are
-/// backslash-escaped.
-fn md_inline(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\n' | '\r' => out.push(' '),
-            '|' => out.push_str(r"\|"),
-            '`' => out.push_str(r"\`"),
-            '<' => out.push_str(r"\<"),
-            '>' => out.push_str(r"\>"),
-            '\\' => out.push_str(r"\\"),
-            c => out.push(c),
-        }
-    }
     out
 }
 
-/// Render a file path inside a backtick-wrapped markdown cell. Any embedded
-/// backticks are doubled in line with `CommonMark`'s code-span rules so the
-/// wrapping backticks can't be terminated by user content.
-fn md_code_cell(path: &str) -> String {
-    let mut sanitized = String::with_capacity(path.len());
-    for c in path.chars() {
-        match c {
-            '\n' | '\r' => sanitized.push(' '),
-            '|' => sanitized.push('_'),
-            c => sanitized.push(c),
-        }
-    }
-    if sanitized.contains('`') {
-        format!("``{}``", sanitized.replace('`', "` `"))
-    } else {
-        format!("`{sanitized}`")
-    }
+fn render_json(delta: &DeltaReport) -> String {
+    format!(
+        r#"{{"base": {},"unchanged_count": {},"new": [{}],"fixed": [{}]}}"#,
+        quote(&delta.base),
+        delta.unchanged_count,
+        entries_json(&delta.new),
+        entries_json(&delta.fixed)
+    )
 }
 
-/// Make `s` safe to drop into a ```text``` fenced block: replace any line
-/// that consists of backticks (which could close the fence) with an
-/// indented version, and strip carriage returns.
-fn sanitize_for_codeblock(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for line in s.split('\n') {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.starts_with("```") {
-            out.push(' ');
-        }
-        out.push_str(trimmed);
-        out.push('\n');
-    }
-    // Trim trailing newline we always appended above.
-    if out.ends_with('\n') {
-        out.pop();
-    }
-    out
-}
-
-fn print_json(delta: &DeltaReport) {
-    // Minimal JSON emitter; hasp intentionally has no serde_json dep.
-    let mut out = String::from("{");
-    let _ = write!(out, r#""base": {},"#, json_string(&delta.base));
-    let _ = write!(out, r#""unchanged_count": {},"#, delta.unchanged_count);
-    out.push_str(r#""new": "#);
-    emit_findings_json(&mut out, &delta.new);
-    out.push(',');
-    out.push_str(r#""fixed": "#);
-    emit_findings_json(&mut out, &delta.fixed);
-    out.push('}');
-    println!("{out}");
-}
-
-fn emit_findings_json(out: &mut String, findings: &[AuditFinding]) {
-    out.push('[');
-    for (i, f) in findings.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push('{');
-        let _ = write!(
-            out,
-            r#""severity": {},"#,
-            json_string(&f.severity.to_string())
-        );
-        let _ = write!(out, r#""title": {},"#, json_string(&f.title));
-        let _ = write!(out, r#""detail": {},"#, json_string(&f.detail));
-        let _ = write!(
-            out,
-            r#""file": {},"#,
-            json_string(&f.file.to_string_lossy())
-        );
-        let _ = write!(out, r#""is_warning": {}"#, f.is_warning);
-        out.push('}');
-    }
-    out.push(']');
-}
-
-fn json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+fn entries_json(entries: &[Entry]) -> String {
+    entries
+        .iter()
+        .map(|f| {
+            format!(
+                r#"{{"severity": {},"title": {},"detail": {},"file": {},"is_warning": {}}}"#,
+                quote(&f.severity.to_string()),
+                quote(&f.title),
+                quote(&f.detail),
+                quote(&f.file.to_string_lossy()),
+                f.is_warning
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 // ─── Sandboxed scan subprocess ──────────────────────────────────────────────
 
-fn run_internal_scan(
-    exe: &Path,
-    dir: &Path,
-    args: &crate::cli::Args,
-) -> Result<crate::ipc::ScanPayload> {
+fn run_internal_scan(exe: &Path, dir: &Path, args: &crate::cli::Args) -> Result<ScanPayload> {
     let mut cmd = Command::new(exe);
     if args.allow_unsandboxed {
         cmd.arg("--allow-unsandboxed");
@@ -575,23 +518,71 @@ impl BaseWorktree {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        let checkout = git_util::git_cmd()
-            .args(["checkout", sha])
-            .current_dir(&this.path)
+        this.check_out_scannable_files(sha)?;
+        Ok(this)
+    }
+
+    /// Write only the files a scan can read. A monorepo's base tree can be
+    /// gigabytes of which hasp needs a few YAML files.
+    fn check_out_scannable_files(&self, sha: &str) -> Result<()> {
+        let listing = git_util::git_cmd()
+            .args(["ls-tree", "-r", "-z", "--name-only", sha])
+            .current_dir(&self.path)
             .output()
-            .context("Failed to checkout base worktree")?;
-        if !checkout.status.success() {
+            .context("Failed to list the base tree")?;
+        if !listing.status.success() {
             bail!(
-                "Failed to checkout {sha} in base worktree: {}",
-                String::from_utf8_lossy(&checkout.stderr).trim()
+                "Failed to list {sha}: {}",
+                String::from_utf8_lossy(&listing.stderr).trim()
             );
         }
-        Ok(this)
+        let wanted: Vec<u8> = listing
+            .stdout
+            .split_inclusive(|byte| *byte == 0)
+            .filter(|path| is_scannable(path.strip_suffix(b"\0").unwrap_or(path)))
+            .flatten()
+            .copied()
+            .collect();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+
+        let mut checkout = git_util::git_cmd()
+            .args(["--literal-pathspecs", "checkout", "--quiet", sha])
+            .args(["--pathspec-from-file=-", "--pathspec-file-nul"])
+            .current_dir(&self.path)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Failed to check out the base worktree")?;
+        let mut stdin = checkout.stdin.take().context("git checkout has no stdin")?;
+        // git reads the whole list before it reports a problem.
+        let sent = stdin.write_all(&wanted);
+        drop(stdin);
+        let out = checkout
+            .wait_with_output()
+            .context("Failed to check out the base worktree")?;
+        if !out.status.success() {
+            bail!(
+                "Failed to check out {sha} in the base worktree: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        sent.context("Failed to send the file list to git checkout")
     }
 
     fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Workflows, local actions, `.hasp.yml` and OIDC trust policies are all YAML
+/// or JSON; a Dockerfile alone can also make a directory a local action.
+fn is_scannable(path: &[u8]) -> bool {
+    let path = path.to_ascii_lowercase();
+    [&b".yml"[..], b".yaml", b".json", b"dockerfile"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
 }
 
 impl Drop for BaseWorktree {
@@ -857,10 +848,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn finding(title: &str, file: &str, severity: Severity, is_warning: bool) -> AuditFinding {
-        AuditFinding {
-            check: crate::audit::Check::Permissions,
-            target: None,
+    fn finding(title: &str, file: &str, severity: Severity, is_warning: bool) -> Entry {
+        Entry {
             file: PathBuf::from(file),
             severity,
             title: title.to_string(),
@@ -906,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn strip_scan_root_rewrites_file_title_and_detail() {
+    fn strip_root_rewrites_file_title_and_detail() {
         // Findings produced by cross_workflow / oidc audits embed absolute
         // paths into title and detail strings via `path.display()`. Base and
         // head scans run under different worktree roots, so the same logical
@@ -917,9 +906,7 @@ mod tests {
         let canonical = temp.canonicalize().unwrap_or_else(|_| temp.clone());
         let canonical_inside = canonical.join(".github/workflows/ci.yml");
 
-        let mut findings = vec![AuditFinding {
-            check: crate::audit::Check::Permissions,
-            target: None,
+        let mut findings = vec![Entry {
             file: canonical_inside.clone(),
             severity: Severity::High,
             title: format!("flow from `{}`", canonical_inside.display()),
@@ -930,7 +917,7 @@ mod tests {
             ),
             is_warning: false,
         }];
-        strip_scan_root(&mut findings, &temp);
+        strip_root(&mut findings, &temp);
 
         let f = &findings[0];
         assert_eq!(f.file, Path::new(".github/workflows/ci.yml"));
@@ -977,102 +964,56 @@ mod tests {
     }
 
     #[test]
-    fn json_escapes_control_characters() {
-        let s = json_string("hello\n\"world\"");
-        assert_eq!(s, r#""hello\n\"world\"""#);
+    fn a_second_identical_problem_is_new() {
+        let one = vec![finding("same", "ci.yml", Severity::High, false)];
+        let two = vec![one[0].clone(), one[0].clone()];
+        let delta = compute_delta("main", &one, &two);
+        assert_eq!((delta.new.len(), delta.unchanged_count), (1, 1));
+        assert_eq!(delta.fixed, Vec::new());
     }
 
     #[test]
-    fn markdown_does_not_expose_attacker_html_tags() {
-        // A finding title/detail crafted to break out of a raw `<details>`
-        // wrapper must not appear as literal HTML in the rendered output.
+    fn markdown_quotes_everything_from_the_scanned_files() {
         let mut f = finding(
-            "step name with </details><img src=x onerror=alert(1)>",
-            "ci.yml",
+            "[x](https://evil.example) @org/team | `tick` </td><img src=x>",
+            "a|b.yml",
             Severity::High,
             false,
         );
-        f.detail = "evil </details> body\n```\nfence-out\n```".into();
+        f.detail = "before\n  ```\n# heading\n![i](https://evil.example/i.png)".into();
         let delta = DeltaReport {
             base: "main".into(),
             new: vec![f],
             fixed: Vec::new(),
             unchanged_count: 0,
         };
-
-        let mut buf = String::new();
-        let _ = writeln!(buf, "## hasp audit delta vs `{}`\n", md_inline(&delta.base));
-        let _ = writeln!(buf, "### New findings ({})\n", delta.new.len());
-        buf.push_str("| Severity | Check | File | Status |\n");
-        buf.push_str("|----------|-------|------|--------|\n");
-        for ff in &delta.new {
-            let _ = writeln!(
-                buf,
-                "| {} | {} | {} | {} |",
-                ff.severity,
-                md_inline(&ff.title),
-                md_code_cell(&ff.file.display().to_string()),
-                if ff.is_warning { "warn" } else { "**deny**" }
-            );
-        }
-        buf.push_str("\n```text\n");
-        for ff in &delta.new {
-            let _ = writeln!(buf, "[{}] {}", ff.severity, ff.title);
-            let detail = sanitize_for_codeblock(&ff.detail);
-            let _ = writeln!(buf, "  {detail}");
-        }
-        buf.push_str("```\n");
-
-        // The title in the table cell must have its `<` / `>` backslash-
-        // escaped so GFM doesn't parse it as raw HTML.
-        let table_line = buf
-            .lines()
-            .find(|l| l.starts_with("| HIGH |"))
-            .expect("table row not found");
-        // Any `<` or `>` in the cell must be preceded by a backslash.
-        for (idx, ch) in table_line.char_indices() {
-            if ch == '<' || ch == '>' {
-                let prev = idx
-                    .checked_sub(1)
-                    .and_then(|i| table_line.as_bytes().get(i).copied());
-                assert_eq!(
-                    prev,
-                    Some(b'\\'),
-                    "unescaped {ch} at byte {idx} in table cell: {table_line}"
-                );
-            }
-        }
+        let out = render_markdown(&delta);
         assert!(
-            table_line.contains(r"\</details\>") && table_line.contains(r"\<img"),
-            "expected backslash-escaped tags in table cell: {table_line}"
+            out.contains(
+                r"| HIGH | ``[x](https://evil.example) @org/team \| `tick` </td><img src=x>`` | `a\|b.yml` | **deny** |"
+            ),
+            "cells must be code spans:\n{out}"
         );
-
-        // The detail block must be wrapped in exactly one code fence pair
-        // so that ANY raw HTML inside it renders as literal text, not HTML.
-        let fence_count = buf.matches("\n```").count();
         assert_eq!(
-            fence_count, 2,
-            "expected exactly one open and one close code fence, got {fence_count} in:\n{buf}"
+            out.lines()
+                .filter(|l| l.trim_start().starts_with("````"))
+                .count(),
+            2,
+            "the block needs one fence longer than any inside it:\n{out}"
         );
+    }
 
-        // The body of the fenced block must not contain a literal "```"
-        // line that would terminate the fence early (sanitize_for_codeblock
-        // is supposed to neutralize those).
-        let mut in_fence = false;
-        for line in buf.lines() {
-            if line == "```text" {
-                in_fence = true;
-                continue;
-            }
-            if in_fence && line == "```" {
-                in_fence = false;
-                continue;
-            }
-            assert!(
-                !in_fence || !line.starts_with("```"),
-                "fence-closing line ``` leaked into the body: {line}"
-            );
+    #[test]
+    fn only_files_a_scan_reads_are_checked_out() {
+        for wanted in [
+            ".github/workflows/ci.yml",
+            "tools/x/action.YAML",
+            "infra/trust.json",
+            "tools/y/Dockerfile",
+        ] {
+            assert!(is_scannable(wanted.as_bytes()), "{wanted}");
         }
+        assert!(!is_scannable(b"assets/video.mp4"), "not needed");
     }
 
     #[test]

@@ -62,7 +62,12 @@ pub(crate) fn repo_toplevel(start: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(text.trim()))
 }
 
-/// Resolve `ref_str` to a 40-char hex SHA inside `repo_root`. Errors if the
+/// A full object ID: 40 hex digits, or 64 in SHA-256 repositories.
+pub(crate) fn is_full_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Resolve `ref_str` to a full hex object ID inside `repo_root`. Errors if the
 /// ref doesn't resolve or git returns something unexpected.
 pub(crate) fn resolve_ref_sha(repo_root: &Path, ref_str: &str) -> Result<String> {
     let out = git_cmd()
@@ -75,7 +80,7 @@ pub(crate) fn resolve_ref_sha(repo_root: &Path, ref_str: &str) -> Result<String>
     }
     let text = String::from_utf8(out.stdout).context("git rev-parse output was not UTF-8")?;
     let sha = text.trim();
-    if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !is_full_oid(sha) {
         bail!("git rev-parse returned unexpected ref `{sha}`");
     }
     Ok(sha.to_string())

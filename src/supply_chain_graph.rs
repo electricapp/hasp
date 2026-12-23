@@ -7,6 +7,7 @@
 //! dependencies.
 
 use crate::audit::AuditFinding;
+use crate::jsonout::quote;
 use crate::scanner::{ActionRef, RefKind};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -390,11 +391,11 @@ pub(crate) fn render_json(graph: &ActionGraph) -> String {
             out,
             "{{\"id\":{},\"kind\":{},\"label\":{},\"depth\":{},\"score\":{:.4}}}",
             n.id,
-            json_str(match n.kind {
+            quote(match n.kind {
                 NodeKind::Workflow => "workflow",
                 NodeKind::Action => "action",
             }),
-            json_str(&n.label),
+            quote(&n.label),
             n.depth,
             n.score
         );
@@ -414,25 +415,6 @@ pub(crate) fn render_json(graph: &ActionGraph) -> String {
         let _ = write!(out, "{r}");
     }
     out.push_str("]}");
-    out
-}
-
-fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
     out
 }
 
@@ -588,7 +570,7 @@ fn collect_online_signals_with_api<A: crate::github::Api>(
         return out;
     }
 
-    // 6 API calls per unique ref against TREE_CALL_BUDGET — warn up front
+    // Several API calls per unique ref against TREE_CALL_BUDGET — warn up front
     // when the workload is large enough to exhaust it, since partial scoring
     // looks like a transient network problem and is easy to miss.
     if keys.len() * PER_REF_CALL_COST > TREE_CALL_BUDGET {

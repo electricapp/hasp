@@ -1,11 +1,14 @@
 use crate::error::{Context, Result};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::Path;
 
-/// Env var carrying the committed workflow hashes from the launcher to the scan
-/// subprocess (which cannot run git itself — execve is denied by its sandbox).
-pub(crate) const INTEGRITY_HASHES_ENV: &str = "HASP_INTEGRITY_HASHES";
+/// Set when the launcher sends the committed workflow hashes on the scan
+/// subprocess's stdin (which cannot run git itself — execve is denied by its
+/// sandbox). The hashes don't go in the variable: Linux caps one at 128 KiB.
+pub(crate) const HASHES_ON_STDIN_ENV: &str = "HASP_INTEGRITY_HASHES_ON_STDIN";
 
 /// Check that every `.yml`/`.yaml` file in `dir` matches the content recorded
 /// by git.  If any file's on-disk content has been modified after `git checkout`
@@ -52,7 +55,13 @@ pub(crate) fn verify_entries(dir: &Path, entries: &[GitStageEntry]) -> Result<()
     for entry in entries {
         let file_path = dir.join(&entry.path);
 
-        let content = match std::fs::read(&file_path) {
+        // Git stores a symlink as a blob holding its target path.
+        let content = if entry.is_symlink {
+            std::fs::read_link(&file_path).map(|t| t.into_os_string().into_encoded_bytes())
+        } else {
+            std::fs::read(&file_path)
+        };
+        let content = match content {
             Ok(c) => c,
             Err(e) => {
                 // File tracked by git but missing on disk — flag it
@@ -61,12 +70,11 @@ pub(crate) fn verify_entries(dir: &Path, entries: &[GitStageEntry]) -> Result<()
             }
         };
 
-        if git_blob_hash(&content) != entry.blob_hash {
+        let actual = git_blob_hash_like(&entry.blob_hash, &content);
+        if actual != entry.blob_hash {
             mismatches.push(format!(
-                "  {} (git: {}, disk: {})",
-                entry.path,
-                entry.blob_hash,
-                git_blob_hash(&content)
+                "  {} (git: {}, disk: {actual})",
+                entry.path, entry.blob_hash,
             ));
         }
     }
@@ -85,12 +93,13 @@ pub(crate) fn verify_entries(dir: &Path, entries: &[GitStageEntry]) -> Result<()
     );
 }
 
-/// Serialize expected hashes for transport to the scan subprocess (env var).
+/// Serialize expected hashes for transport to the scan subprocess.
 /// Each entry is `<blob_hash>:<hex(path)>`, joined by `;`. Hex-encoding the path
-/// keeps the format unambiguous regardless of bytes in the filename.
+/// keeps the format unambiguous regardless of bytes in the filename. Symlinks
+/// are left out: the scanner reads the file they point to, under its own name.
 pub(crate) fn encode_expected_hashes(entries: &[GitStageEntry]) -> String {
     let mut out = String::new();
-    for entry in entries {
+    for entry in entries.iter().filter(|e| !e.is_symlink) {
         if !out.is_empty() {
             out.push(';');
         }
@@ -103,28 +112,27 @@ pub(crate) fn encode_expected_hashes(entries: &[GitStageEntry]) -> String {
     out
 }
 
-/// Inverse of [`encode_expected_hashes`]. Lenient: malformed entries are skipped
-/// (the launcher-side check already ran, so this only *adds* verification).
-pub(crate) fn decode_expected_hashes(s: &str) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
-    for entry in s.split(';').filter(|e| !e.is_empty()) {
-        let Some((hash, hex_path)) = entry.split_once(':') else {
-            continue;
-        };
-        if hex_path.len() % 2 != 0 {
-            continue;
-        }
-        let bytes: Option<Vec<u8>> = (0..hex_path.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex_path[i..i + 2], 16).ok())
-            .collect();
-        if let Some(bytes) = bytes
-            && let Ok(path) = String::from_utf8(bytes)
-        {
-            map.insert(path, hash.to_string());
-        }
+/// Inverse of [`encode_expected_hashes`]. Any malformed entry is an error: a
+/// dropped one would silently leave its file unverified.
+pub(crate) fn decode_expected_hashes(s: &str) -> Result<HashMap<String, String>> {
+    s.split(';')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            decode_entry(entry).context("Malformed workflow integrity data from the launcher")
+        })
+        .collect()
+}
+
+fn decode_entry(entry: &str) -> Option<(String, String)> {
+    let (hash, hex_path) = entry.split_once(':')?;
+    if !hex_path.is_ascii() || hex_path.len() % 2 != 0 {
+        return None;
     }
-    map
+    let path: Option<Vec<u8>> = (0..hex_path.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex_path[i..i + 2], 16).ok())
+        .collect();
+    Some((String::from_utf8(path?).ok()?, hash.to_string()))
 }
 
 /// Walk up from `dir` to check whether a `.git` directory (or file, for
@@ -153,6 +161,7 @@ fn has_git_dir(dir: &Path) -> bool {
 
 /// A single blob entry from the committed `HEAD` tree.
 pub(crate) struct GitStageEntry {
+    is_symlink: bool,
     blob_hash: String,
     path: String,
 }
@@ -221,6 +230,7 @@ fn git_ls_files_stage(dir: &Path) -> Result<Vec<GitStageEntry>> {
         }
 
         entries.push(GitStageEntry {
+            is_symlink: parts[0] == "120000",
             blob_hash: parts[2].to_string(),
             // Paths are relative to `dir` thanks to `git -C <dir>`, so the
             // caller can join directly: `dir.join(&entry.path)`.
@@ -231,14 +241,26 @@ fn git_ls_files_stage(dir: &Path) -> Result<Vec<GitStageEntry>> {
     Ok(entries)
 }
 
-/// Compute the SHA-1 hash of content using git's blob format:
-/// `blob <size>\0<content>`
-pub(crate) fn git_blob_hash(content: &[u8]) -> String {
+/// Git's object ID for `content` as a blob (`blob <size>\0<content>`), in the
+/// hash algorithm that produced `expected`: 64 hex digits in SHA-256
+/// repositories, 40 otherwise.
+pub(crate) fn git_blob_hash_like(expected: &str, content: &[u8]) -> String {
     let header = format!("blob {}\0", content.len());
-    let mut hasher = Sha1::new();
-    hasher.update(header.as_bytes());
-    hasher.update(content);
-    hasher.finalize().iter().fold(String::new(), |mut s, b| {
+    if expected.len() == 64 {
+        hex(&Sha256::new()
+            .chain_update(header)
+            .chain_update(content)
+            .finalize())
+    } else {
+        hex(&Sha1::new()
+            .chain_update(header)
+            .chain_update(content)
+            .finalize())
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
         s
     })
@@ -266,6 +288,10 @@ mod tests {
     }
 
     fn temp_repo(tag: &str) -> std::path::PathBuf {
+        temp_repo_with(tag, &[])
+    }
+
+    fn temp_repo_with(tag: &str, init_args: &[&str]) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
@@ -275,7 +301,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(path.join(".github/workflows")).expect("mkdir temp repo");
-        git(&path, &["init", "-q"]);
+        git(&path, &[&["init", "-q"], init_args].concat());
         path
     }
 
@@ -318,14 +344,14 @@ mod tests {
     #[test]
     fn git_blob_hash_matches_known_value() {
         // Verify against `printf "hello" | git hash-object --stdin`
-        let hash = git_blob_hash(b"hello");
+        let hash = git_blob_hash_like("", b"hello");
         assert_eq!(
             hash, "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0",
             "git blob hash of 'hello' should match `git hash-object --stdin`"
         );
 
         // Verify against `printf "hello world" | git hash-object --stdin`
-        let hash = git_blob_hash(b"hello world");
+        let hash = git_blob_hash_like("", b"hello world");
         assert_eq!(
             hash, "95d09f2b10159347eece71399a7e2e907ea3df4f",
             "git blob hash of 'hello world' should match `git hash-object --stdin`"
@@ -335,7 +361,7 @@ mod tests {
     #[test]
     fn git_blob_hash_empty_content() {
         // `echo -n "" | git hash-object --stdin` = e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-        let hash = git_blob_hash(b"");
+        let hash = git_blob_hash_like("", b"");
         assert_eq!(
             hash, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
             "git blob hash of empty content should match git's empty blob"
@@ -346,17 +372,19 @@ mod tests {
     fn expected_hashes_encode_decode_round_trips() {
         let entries = vec![
             GitStageEntry {
+                is_symlink: false,
                 blob_hash: "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0".into(),
                 path: "ci.yml".into(),
             },
             GitStageEntry {
+                is_symlink: false,
                 // Non-ASCII filename: the hex path encoding must survive it.
                 blob_hash: "95d09f2b10159347eece71399a7e2e907ea3df4f".into(),
                 path: "déploy.yaml".into(),
             },
         ];
         let encoded = encode_expected_hashes(&entries);
-        let decoded = decode_expected_hashes(&encoded);
+        let decoded = decode_expected_hashes(&encoded).expect("round trip");
         assert_eq!(decoded.len(), 2);
         assert_eq!(
             decoded.get("ci.yml").map(String::as_str),
@@ -369,10 +397,46 @@ mod tests {
     }
 
     #[test]
-    fn decode_expected_hashes_skips_malformed_entries() {
-        // No panic, and well-formed entries still decode.
-        let decoded = decode_expected_hashes("nocolon;deadbeef:zz;abc:6369");
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded.get("ci").map(String::as_str), Some("abc"));
+    fn decode_expected_hashes_rejects_malformed_entries() {
+        for bad in ["nocolon", "deadbeef:zz", "abc:636", "ok:6369;é:éé"] {
+            assert!(decode_expected_hashes(bad).is_err(), "{bad} should fail");
+        }
+        assert_eq!(decode_expected_hashes("").expect("empty").len(), 0);
+    }
+
+    #[test]
+    fn sha256_repositories_are_verified() {
+        let repo = temp_repo_with("sha256", &["--object-format=sha256"]);
+        let wf = repo.join(".github/workflows/ci.yml");
+        std::fs::write(&wf, "name: clean\n").expect("write");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "clean"]);
+        let dir = repo.join(".github/workflows");
+        check_workflow_integrity(&dir).expect("untouched file should pass");
+        std::fs::write(&wf, "name: tampered\n").expect("write");
+        assert!(check_workflow_integrity(&dir).is_err(), "tamper must fail");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_workflows_are_checked_by_their_target_path() {
+        use std::os::unix::fs::symlink;
+        let repo = temp_repo("symlink");
+        let link = repo.join(".github/workflows/link.yml");
+        std::fs::write(repo.join("shared.yml"), "name: shared\n").expect("write");
+        symlink("../../shared.yml", &link).expect("symlink");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "link"]);
+        let dir = repo.join(".github/workflows");
+        check_workflow_integrity(&dir).expect("untouched symlink should pass");
+
+        std::fs::remove_file(&link).expect("unlink");
+        symlink("/tmp/elsewhere.yml", &link).expect("symlink");
+        assert!(
+            check_workflow_integrity(&dir).is_err(),
+            "a retargeted symlink must fail"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

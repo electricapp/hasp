@@ -15,6 +15,7 @@ mod jsonout;
 mod manifest;
 mod netguard;
 mod oidc;
+mod output;
 mod policy;
 mod proxy;
 mod replay;
@@ -58,7 +59,7 @@ fn main() {
         .expect("rustls CryptoProvider already installed");
 
     if let Err(e) = run() {
-        eprintln!("hasp: error: {e}");
+        eprintln!("hasp: error: {}", output::text(&e.to_string()));
         std::process::exit(2);
     }
 }
@@ -136,7 +137,14 @@ fn parent_exe_matches_self() -> Option<bool> {
 }
 
 fn run() -> Result<()> {
+    // Covers help text and the subcommands that only print. The modes that
+    // write to child processes turn it off again below.
+    let internal = std::env::args().any(|arg| arg.starts_with("--internal-"));
+    output::die_on_closed_pipe(!internal);
     let args = cli::parse();
+    if matches!(args.mode, Mode::Launcher | Mode::Exec) {
+        output::die_on_closed_pipe(false);
+    }
 
     // ── Self-check (needs full filesystem + network, runs before sandbox) ─────
     if args.self_check {
@@ -320,6 +328,7 @@ fn run_launcher(args: &cli::Args) -> Result<()> {
     // All children have exited and their output has been collected. The
     // launcher only needs to format results to stdout/stderr and exit.
     sandbox::phase3_deny_launcher(args.allow_unsandboxed)?;
+    output::die_on_closed_pipe(true);
 
     // Policy enables audit even without --paranoid. Compute the (possibly
     // suppressed) finding set once; it feeds both the text and JSON output.
@@ -702,9 +711,13 @@ fn run_internal_scan(args: &cli::Args) -> Result<()> {
 
     // Committed workflow hashes handed down by the launcher (which can run git);
     // the scanner verifies the bytes it actually reads against them.
-    let expected_hashes = std::env::var(integrity::INTEGRITY_HASHES_ENV)
-        .ok()
-        .map(|s| integrity::decode_expected_hashes(&s));
+    let expected_hashes = if std::env::var_os(integrity::HASHES_ON_STDIN_ENV).is_some() {
+        let encoded = std::io::read_to_string(std::io::stdin())
+            .context("Failed to read workflow integrity data")?;
+        Some(integrity::decode_expected_hashes(&encoded)?)
+    } else {
+        None
+    };
     let scan = scanner::scan_directory_with_integrity(&canonical_dir, expected_hashes)?;
     let run_audit = args.paranoid || policy.has_any_enabled_check();
     let audit_findings = if run_audit {
@@ -829,17 +842,25 @@ fn run_scan_subprocess(
 ) -> Result<ipc::ScanPayload> {
     let mut cmd = build_child_command(exe, args);
     cmd.arg("--internal-scan")
-        .stdin(Stdio::null())
+        .stdin(if integrity_hashes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    let env: Vec<(&str, Option<OsString>)> = integrity_hashes.map_or_else(Vec::new, |h| {
-        vec![(integrity::INTEGRITY_HASHES_ENV, Some(OsString::from(h)))]
-    });
-    apply_env_allowlist(&mut cmd, &env);
+    let on_stdin = integrity_hashes.map(|_| OsString::from("1"));
+    apply_env_allowlist(&mut cmd, &[(integrity::HASHES_ON_STDIN_ENV, on_stdin)]);
 
-    let output = cmd
-        .output()
-        .context("Failed to launch scanner subprocess")?;
+    let mut child = cmd.spawn().context("Failed to launch scanner subprocess")?;
+    if let (Some(hashes), Some(mut stdin)) = (integrity_hashes, child.stdin.take()) {
+        // The scanner reads all of this before it writes anything. If it has
+        // already died, its exit status below is the error worth reporting.
+        let _ = stdin.write_all(hashes.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .context("Failed to read scanner subprocess output")?;
 
     ensure_child_success("scanner", output.status)?;
     ipc::read_scan_payload(output.stdout.as_slice())

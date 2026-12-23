@@ -434,7 +434,7 @@ fn verify_scanned_integrity(path: &Path, content: &[u8], state: &mut ScanState) 
         Some(h) => h.clone(),
         None => return,
     };
-    let actual = crate::integrity::git_blob_hash(content);
+    let actual = crate::integrity::git_blob_hash_like(&expected_hash, content);
     if actual != expected_hash {
         state
             .integrity_mismatches

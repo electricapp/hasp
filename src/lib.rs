@@ -55,6 +55,8 @@ pub(crate) mod netguard;
 #[cfg(feature = "fuzz-exports")]
 pub(crate) mod oidc;
 #[cfg(feature = "fuzz-exports")]
+pub(crate) mod output;
+#[cfg(feature = "fuzz-exports")]
 pub(crate) mod policy;
 #[cfg(feature = "fuzz-exports")]
 pub(crate) mod proxy;

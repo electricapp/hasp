@@ -1,5 +1,6 @@
 use crate::audit::AuditFinding;
 use crate::github::{CompareResult, VerificationResult, VerificationStatus};
+use crate::output::say;
 use crate::policy::{self, Policy};
 use crate::scanner::{ActionRefChange, ContainerRef, ContainerRefKind, SkippedRef, SkippedRefKind};
 use std::collections::BTreeMap;
@@ -15,11 +16,13 @@ pub(crate) fn print_skipped_refs(skipped: &[SkippedRef]) -> bool {
         by_file.entry(s.file.as_path()).or_default().push(s);
     }
 
-    println!("\n{}", "=".repeat(72));
-    println!("Unauditable references: {} finding(s)\n", skipped.len());
+    println!();
+    say!("{}", "=".repeat(72));
+    say!("Unauditable references: {} finding(s)", skipped.len());
+    println!();
 
     for (file, refs) in &by_file {
-        println!("{}", file.display());
+        say!("{}", file.display());
         for r in refs {
             let kind = match r.kind {
                 SkippedRefKind::RemoteReusableWorkflow => "remote reusable workflow",
@@ -27,7 +30,7 @@ pub(crate) fn print_skipped_refs(skipped: &[SkippedRef]) -> bool {
                     "local ref"
                 }
             };
-            println!("  FAIL  {kind} `{}`  ({})", r.uses_str, r.detail);
+            say!("  FAIL  {kind} `{}`  ({})", r.uses_str, r.detail);
         }
     }
 
@@ -49,11 +52,12 @@ pub(crate) fn print_container_refs(refs: &[ContainerRef], strict: bool) -> bool 
     let mut n_fail = 0_usize;
 
     for (file, file_refs) in &by_file {
-        println!("\n{}", file.display());
+        println!();
+        say!("{}", file.display());
 
         for r in file_refs {
             let (tag, detail, is_failure) = format_container_ref(r, strict);
-            println!("  {:<4}  {}  ({})", tag, r.image, detail);
+            say!("  {:<4}  {}  ({})", tag, r.image, detail);
 
             if r.is_pinned() {
                 n_pass += 1;
@@ -66,8 +70,8 @@ pub(crate) fn print_container_refs(refs: &[ContainerRef], strict: bool) -> bool 
     }
 
     println!();
-    println!("{}", "=".repeat(72));
-    println!("Container check: {n_pass} passed, {n_warn} warned, {n_fail} failed");
+    say!("{}", "=".repeat(72));
+    say!("Container check: {n_pass} passed, {n_warn} warned, {n_fail} failed");
 
     n_fail > 0
 }
@@ -92,7 +96,8 @@ pub(crate) fn print_results(results: &[VerificationResult], strict: bool, policy
     let mut suggestions: Vec<String> = Vec::new();
 
     for (file, file_results) in &by_file {
-        println!("\n{}", file.display());
+        println!();
+        say!("{}", file.display());
 
         for r in file_results {
             // Resolve per-action pin policy
@@ -113,7 +118,7 @@ pub(crate) fn print_results(results: &[VerificationResult], strict: bool, policy
                 continue;
             }
 
-            println!(
+            say!(
                 "  {:<4}  {}@{}  ({})",
                 tag,
                 target,
@@ -146,15 +151,16 @@ pub(crate) fn print_results(results: &[VerificationResult], strict: bool, policy
     }
 
     println!();
-    println!("{}", "=".repeat(72));
-    println!("Pin check: {n_pass} passed, {n_warn} warned, {n_fail} failed, {n_skip} skipped");
+    say!("{}", "=".repeat(72));
+    say!("Pin check: {n_pass} passed, {n_warn} warned, {n_fail} failed, {n_skip} skipped");
 
     if !suggestions.is_empty() {
-        println!("\nSuggested pins:");
+        println!();
+        say!("Suggested pins:");
         suggestions.sort();
         suggestions.dedup();
         for s in &suggestions {
-            println!("{s}");
+            say!("{s}");
         }
     }
 
@@ -163,12 +169,15 @@ pub(crate) fn print_results(results: &[VerificationResult], strict: bool, policy
 
 pub(crate) fn print_audit_findings(findings: &[AuditFinding], suppressed_count: usize) -> bool {
     if findings.is_empty() && suppressed_count == 0 {
-        println!("\nParanoid audit: 0 findings");
+        println!();
+        say!("Paranoid audit: 0 findings");
         return false;
     }
 
-    println!("\n{}", "=".repeat(72));
-    println!("Paranoid audit: {} finding(s)\n", findings.len());
+    println!();
+    say!("{}", "=".repeat(72));
+    say!("Paranoid audit: {} finding(s)", findings.len());
+    println!();
 
     let mut n_deny = 0_usize;
     let mut n_warn = 0_usize;
@@ -180,20 +189,20 @@ pub(crate) fn print_audit_findings(findings: &[AuditFinding], suppressed_count: 
         } else {
             n_deny += 1;
         }
-        println!("  [{:<4}]  [{:<4}]  {}", f.severity, tag, f.title);
-        println!("                 File: {}", f.file.display());
+        say!("  [{:<4}]  [{:<4}]  {}", f.severity, tag, f.title);
+        say!("                 File: {}", f.file.display());
         for line in textwrap(&f.detail, 57) {
-            println!("                 {line}");
+            say!("                 {line}");
         }
         println!();
     }
 
     if suppressed_count > 0 {
-        println!("  ({suppressed_count} finding(s) suppressed by policy)");
+        say!("  ({suppressed_count} finding(s) suppressed by policy)");
         println!();
     }
 
-    println!("Audit totals: {n_deny} denied, {n_warn} warned, {suppressed_count} suppressed");
+    say!("Audit totals: {n_deny} denied, {n_warn} warned, {suppressed_count} suppressed");
     // Only denied findings (non-warning) cause exit code 1
     n_deny > 0
 }
@@ -277,22 +286,29 @@ pub(crate) fn print_upstream_changes(results: &[CompareResult]) {
         return;
     }
 
-    println!("\n{}", "=".repeat(72));
-    println!("Upstream changes: {} action(s) updated\n", results.len());
+    println!();
+    say!("{}", "=".repeat(72));
+    say!("Upstream changes: {} action(s) updated", results.len());
+    println!();
 
     for cr in results {
         let old_short = &cr.old_sha[..cr.old_sha.len().min(12)];
         let new_short = &cr.new_sha[..cr.new_sha.len().min(12)];
-        println!(
+        say!(
             "  {}/{}  {} \u{2192} {}  ({} commits, {} files)",
-            cr.owner, cr.repo, old_short, new_short, cr.ahead_by, cr.files_changed,
+            cr.owner,
+            cr.repo,
+            old_short,
+            new_short,
+            cr.ahead_by,
+            cr.files_changed,
         );
 
         let max_summaries = 5;
         for (i, summary) in cr.commit_summaries.iter().enumerate() {
             if i >= max_summaries {
                 let remaining = cr.commit_summaries.len() - max_summaries;
-                println!("    ... and {remaining} more");
+                say!("    ... and {remaining} more");
                 break;
             }
             let truncated: std::borrow::Cow<'_, str> = if summary.len() > 72 {
@@ -306,11 +322,11 @@ pub(crate) fn print_upstream_changes(results: &[CompareResult]) {
             } else {
                 summary.as_str().into()
             };
-            println!("    - {truncated}");
+            say!("    - {truncated}");
         }
 
         if !cr.html_url.is_empty() {
-            println!("    {}", cr.html_url);
+            say!("    {}", cr.html_url);
         }
         println!();
     }
@@ -321,11 +337,13 @@ pub(crate) fn print_upstream_changes_no_detail(changes: &[ActionRefChange]) {
         return;
     }
 
-    println!("\n{}", "=".repeat(72));
-    println!(
-        "Upstream changes: {} action SHA(s) changed (no API detail — no token or --no-verify)\n",
+    println!();
+    say!("{}", "=".repeat(72));
+    say!(
+        "Upstream changes: {} action SHA(s) changed (no API detail — no token or --no-verify)",
         changes.len()
     );
+    println!();
 
     for change in changes {
         let old_short = &change.old_sha[..change.old_sha.len().min(12)];
@@ -334,7 +352,7 @@ pub(crate) fn print_upstream_changes_no_detail(changes: &[ActionRefChange]) {
             || format!("{}/{}", change.owner, change.repo),
             |path| format!("{}/{}/{}", change.owner, change.repo, path),
         );
-        println!("  {target}  {old_short} \u{2192} {new_short}");
+        say!("  {target}  {old_short} \u{2192} {new_short}");
     }
     println!();
 }

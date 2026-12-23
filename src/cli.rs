@@ -767,7 +767,7 @@ USAGE:
 
 OPTIONS:
     --since <WINDOW>               How far back to walk [default: 30d]
-                                   Anything `git log --since=` accepts
+                                   6h, 30d, 2w, 3 months, 1y, or 2026-01-31
                                    (e.g. 30d, 2w, 6h, yesterday)
     --format terse|markdown|json   Output format [default: terse]
     -d, --dir <DIR>                Workflow directory [default: .github/workflows]

@@ -22,6 +22,9 @@ pub(crate) fn esc(s: &str) -> String {
                 // infallible; the Result is discarded deliberately.
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
+            // `##[command]` is a legacy workflow command wherever it appears in
+            // a CI log line, and this is an equivalent spelling in JSON.
+            '[' if out.ends_with("##") => out.push_str("\\u005b"),
             c => out.push(c),
         }
     }
