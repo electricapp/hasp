@@ -4,6 +4,8 @@ mod json;
 mod provenance;
 mod sigstore;
 pub(crate) mod slsa;
+#[cfg(test)]
+mod testing;
 mod transitive;
 mod verify;
 

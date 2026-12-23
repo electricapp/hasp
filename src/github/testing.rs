@@ -1,0 +1,146 @@
+//! Test support.
+
+#![allow(dead_code)]
+
+/// Just enough DER to build certificates that carry real signatures.
+pub(crate) mod certs {
+    use ring::rand::SystemRandom;
+    use ring::signature::{
+        ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _,
+    };
+
+    const EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+    const SAN: &[u8] = &[0x55, 0x1D, 0x11];
+    const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
+    const OIDC_ISSUER_V1: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xBF, 0x30, 0x01, 0x01];
+    const OIDC_ISSUER_V2: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xBF, 0x30, 0x01, 0x08];
+
+    pub(crate) fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match u8::try_from(value.len()) {
+            Ok(len) if len < 0x80 => out.push(len),
+            Ok(len) => out.extend_from_slice(&[0x81, len]),
+            Err(_) => {
+                let len = u16::try_from(value.len()).expect("test data is small");
+                out.push(0x82);
+                out.extend_from_slice(&len.to_be_bytes());
+            }
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn seq(children: &[&[u8]]) -> Vec<u8> {
+        tlv(0x30, &children.concat())
+    }
+
+    /// An ECDSA key: P-256 for leaves, P-384 for Fulcio-like CAs.
+    pub(crate) struct Key {
+        pair: EcdsaKeyPair,
+        p384: bool,
+    }
+
+    impl Key {
+        pub(crate) fn new(p384: bool) -> Self {
+            let rng = SystemRandom::new();
+            let algorithm = if p384 {
+                &ECDSA_P384_SHA384_ASN1_SIGNING
+            } else {
+                &ECDSA_P256_SHA256_ASN1_SIGNING
+            };
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).expect("key generation");
+            let pair =
+                EcdsaKeyPair::from_pkcs8(algorithm, pkcs8.as_ref(), &rng).expect("own pkcs8");
+            Self { pair, p384 }
+        }
+
+        pub(crate) fn point(&self) -> Vec<u8> {
+            self.pair.public_key().as_ref().to_vec()
+        }
+
+        pub(crate) fn sign(&self, message: &[u8]) -> Vec<u8> {
+            let signature = self.pair.sign(&SystemRandom::new(), message);
+            signature.expect("signing").as_ref().to_vec()
+        }
+
+        /// DER `SubjectPublicKeyInfo`.
+        pub(crate) fn spki(&self) -> Vec<u8> {
+            let curve: &[u8] = if self.p384 {
+                &[0x2B, 0x81, 0x04, 0x00, 0x22]
+            } else {
+                &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+            };
+            let algorithm = seq(&[&tlv(0x06, EC_PUBLIC_KEY), &tlv(0x06, curve)]);
+            seq(&[&algorithm, &tlv(0x03, &[&[0], &*self.point()].concat())])
+        }
+
+        fn signature_algorithm(&self) -> Vec<u8> {
+            let hash = if self.p384 { 0x03 } else { 0x02 };
+            seq(&[&tlv(
+                0x06,
+                &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, hash],
+            )])
+        }
+    }
+
+    /// The contents of a `Name` with one common name.
+    pub(crate) fn name(cn: &str) -> Vec<u8> {
+        let attribute = seq(&[&tlv(0x06, &[0x55, 0x04, 0x03]), &tlv(0x0C, cn.as_bytes())]);
+        tlv(0x31, &attribute)
+    }
+
+    fn extension(oid: &[u8], value: &[u8]) -> Vec<u8> {
+        seq(&[&tlv(0x06, oid), &tlv(0x04, value)])
+    }
+
+    pub(crate) fn san_uri(uri: &str) -> Vec<u8> {
+        extension(SAN, &seq(&[&tlv(0x86, uri.as_bytes())]))
+    }
+
+    pub(crate) fn san_email(address: &str) -> Vec<u8> {
+        extension(SAN, &seq(&[&tlv(0x81, address.as_bytes())]))
+    }
+
+    pub(crate) fn san_dns(host: &str) -> Vec<u8> {
+        extension(SAN, &seq(&[&tlv(0x82, host.as_bytes())]))
+    }
+
+    pub(crate) fn oidc_issuer(issuer: &str) -> Vec<u8> {
+        extension(OIDC_ISSUER_V2, &tlv(0x0C, issuer.as_bytes()))
+    }
+
+    pub(crate) fn oidc_issuer_v1(issuer: &str) -> Vec<u8> {
+        extension(OIDC_ISSUER_V1, issuer.as_bytes())
+    }
+
+    pub(crate) fn is_ca() -> Vec<u8> {
+        extension(BASIC_CONSTRAINTS, &seq(&[&tlv(0x01, &[0xFF])]))
+    }
+
+    /// A v3 certificate for `key`, valid from 2020 to 2049.
+    pub(crate) fn certificate(
+        subject: &str,
+        key: &Key,
+        issuer: &str,
+        issuer_key: &Key,
+        extensions: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let validity = seq(&[&tlv(0x17, b"200101000000Z"), &tlv(0x17, b"491231235959Z")]);
+        let tbs = seq(&[
+            &tlv(0xA0, &tlv(0x02, &[2])),
+            &tlv(0x02, &[1]),
+            &issuer_key.signature_algorithm(),
+            &tlv(0x30, &name(issuer)),
+            &validity,
+            &tlv(0x30, &name(subject)),
+            &key.spki(),
+            &tlv(0xA3, &tlv(0x30, &extensions.concat())),
+        ]);
+        let signature = [&[0], &*issuer_key.sign(&tbs)].concat();
+        seq(&[
+            &tbs,
+            &issuer_key.signature_algorithm(),
+            &tlv(0x03, &signature),
+        ])
+    }
+}

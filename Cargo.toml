@@ -102,6 +102,7 @@ redundant_pub_crate = "allow"   # conflicts with rust::unreachable_pub
 # ureq:        Blocking HTTP client (no tokio, no hyper)
 #   + tls:     rustls (pure Rust TLS) + webpki-roots (compiled-in Mozilla CAs)
 # rustls:      Direct TLS config for custom certificate pinning
+# webpki:      The validated certificate path that pins are checked against
 # mimalloc:    Hardened allocator (secure mode)
 #
 # One intentional C dependency (mimalloc). Zero proc macros. Zero async runtimes.
@@ -110,10 +111,11 @@ base64 = "0.23"
 mimalloc = { version = "0.1", features = ["secure"] }
 ring = "0.17"                  # ECDSA P-256 for DSSE attestation signature verification
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring"] }
 webpki-roots = "1.0"
 yaml-rust2 = "0.13"
 # `rustls-no-provider`: TLS without aws-lc-rs or bundled roots. SPKI pinning is
-# applied by the custom `Connector` in `src/github/client.rs`.
+# applied by the custom `Connector` in `src/github/connector.rs`.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
 sha1 = "0.11"                  # SHA-1 for git blob hash (workflow integrity check)
 sha2 = "0.11"                  # SHA-256 for --self-check binary verification

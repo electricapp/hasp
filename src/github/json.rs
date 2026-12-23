@@ -1,7 +1,5 @@
 use crate::error::{Context, Result, bail};
 use base64::Engine as _;
-use rustls::pki_types::CertificateDer;
-use sha2::Digest;
 use std::sync::OnceLock;
 use yaml_rust2::Yaml;
 
@@ -219,13 +217,6 @@ pub(super) fn api_url(path: &str) -> String {
         "api_url expects a relative path, not a full URL"
     );
     format!("https://api.github.com/{}", path.trim_start_matches('/'))
-}
-
-pub(super) fn spki_hash(cert: &CertificateDer<'_>) -> std::result::Result<[u8; 32], rustls::Error> {
-    let parsed = rustls::server::ParsedCertificate::try_from(cert)?;
-    let mut hasher = sha2::Sha256::new();
-    Digest::update(&mut hasher, parsed.subject_public_key_info().as_ref());
-    Ok(hasher.finalize().into())
 }
 
 #[cfg(test)]

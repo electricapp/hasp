@@ -2,6 +2,7 @@ use crate::error::{Context, Result, bail};
 use crate::token::{SecureToken, scrub_string};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use sha2::{Digest as _, Sha256};
 use std::net::SocketAddr;
 use std::sync::{
     Arc,
@@ -19,8 +20,7 @@ use super::connector::pinned_agent;
 use super::json::{
     api_url, find_tag_in_parsed_list, key_author, key_commit, key_committer, key_date, key_status,
     key_verification, key_verified, parse_compare_response, parse_contents_body,
-    parse_git_ref_target, parse_git_tag_info, parse_json_doc, parse_repo_info, spki_hash,
-    yaml_field_cached,
+    parse_git_ref_target, parse_git_tag_info, parse_json_doc, parse_repo_info, yaml_field_cached,
 };
 
 // ─── Result types ────────────────────────────────────────────────────────────
@@ -159,18 +159,19 @@ pub(super) struct AnnotatedTagInfo {
 // ─── TLS pinning ─────────────────────────────────────────────────────────────
 
 // SPKI SHA-256 pins for GitHub's certificate hierarchies. Pinning is an
-// *additional* constraint applied after standard WebPKI chain validation
-// (see `PinnedCertVerifier`), so it narrows which intermediates we accept
-// without weakening name/expiry/revocation checks.
+// *additional* constraint on top of standard WebPKI validation (see
+// `PinnedCertVerifier`): the chain that validates must contain a pinned key.
 //
 // Two hierarchies must be covered because `hasp self-check` follows GitHub's
 // 302 redirect from github.com to the release-asset CDN:
 //   * api.github.com / github.com  → Sectigo (first three pins)
 //   * release-assets.githubusercontent.com / objects.githubusercontent.com
-//       → Let's Encrypt (the R* / E* intermediates below)
-// All current Let's Encrypt intermediates are pinned so routine intermediate
-// rotation (R10–R13, E5–E8) does not break the integrity check.
-pub(super) const PINNED_SPKI_HASHES: &[[u8; 32]] = &[
+//       → Let's Encrypt
+// All Let's Encrypt intermediates that can currently appear in a chain are
+// pinned, so routine rotation does not break the integrity check: Y* are in use
+// or on standby until 2028-09-02; R1x and E* no longer issue and expire
+// 2027-03-12.
+const PINNED_SPKI_HASHES: &[[u8; 32]] = &[
     [
         0xb6, 0xdf, 0x51, 0x92, 0xc7, 0x52, 0x04, 0x68, 0xa2, 0x79, 0x38, 0xb2, 0x5a, 0x45, 0x3c,
         0x83, 0x73, 0x0e, 0x98, 0x2a, 0xdf, 0x31, 0xcb, 0xd7, 0x0c, 0x60, 0xb8, 0x64, 0x02, 0xec,
@@ -234,6 +235,42 @@ pub(super) const PINNED_SPKI_HASHES: &[[u8; 32]] = &[
         0x7f, 0xef, 0x2a, 0x93, 0xb8, 0x11, 0xcd, 0xed, 0xfa, 0xd7, 0x62, 0x4c, 0xc2, 0x83, 0xb7,
         0xcd, 0xd5,
     ],
+    // YE1 (Let's Encrypt ECDSA) intermediate
+    [
+        0x6e, 0xbc, 0xef, 0xb4, 0x21, 0x0b, 0x08, 0x86, 0x54, 0xa3, 0x8b, 0x03, 0xfe, 0xa3, 0xd7,
+        0xd1, 0xc7, 0x11, 0xb4, 0xfb, 0x1d, 0xdc, 0x36, 0x3a, 0x45, 0xf9, 0xb1, 0xa4, 0xe5, 0x3d,
+        0xa0, 0x1e,
+    ],
+    // YE2 (Let's Encrypt ECDSA) intermediate
+    [
+        0xb3, 0xfb, 0x5d, 0x00, 0xe9, 0x94, 0xcd, 0xdf, 0x2c, 0xc9, 0xa4, 0xee, 0xa9, 0xf8, 0x06,
+        0xbc, 0x57, 0x27, 0xe8, 0x3c, 0xc0, 0xe4, 0x29, 0x9b, 0xf9, 0x56, 0xf2, 0xd5, 0x24, 0xfe,
+        0x53, 0x76,
+    ],
+    // YE3 (Let's Encrypt ECDSA, backup) intermediate
+    [
+        0xa6, 0x98, 0xa2, 0x08, 0x24, 0xbe, 0x04, 0xe4, 0x7a, 0x1a, 0x33, 0xc4, 0xfa, 0x48, 0x87,
+        0x31, 0xbe, 0x92, 0x01, 0x1f, 0x23, 0xa3, 0x1e, 0x90, 0x0e, 0x2c, 0xa2, 0x6c, 0x9c, 0x2a,
+        0xcf, 0xce,
+    ],
+    // YR1 (Let's Encrypt RSA) intermediate
+    [
+        0x2e, 0x83, 0x07, 0x06, 0x8b, 0x6d, 0xb6, 0x20, 0xe4, 0xa3, 0x9d, 0x06, 0x8b, 0x5d, 0xee,
+        0x5d, 0x6e, 0xf5, 0x78, 0x8c, 0xbb, 0x2c, 0x0b, 0x6d, 0x23, 0xea, 0xd8, 0x4f, 0xcc, 0x17,
+        0x17, 0x8c,
+    ],
+    // YR2 (Let's Encrypt RSA) intermediate
+    [
+        0x9d, 0x63, 0x7b, 0x3d, 0x27, 0xa9, 0xe5, 0x70, 0xd0, 0x76, 0x07, 0xb9, 0xcc, 0xad, 0xb8,
+        0x0a, 0x70, 0x91, 0x5c, 0x7a, 0xf7, 0x2a, 0xfc, 0xe1, 0x28, 0x41, 0xb1, 0xb1, 0xda, 0x82,
+        0x5f, 0xd1,
+    ],
+    // YR3 (Let's Encrypt RSA, backup) intermediate
+    [
+        0x51, 0xaa, 0xa8, 0x7d, 0x98, 0x4b, 0x55, 0x9a, 0xc6, 0x9e, 0x92, 0x9f, 0x88, 0x8a, 0x02,
+        0x2d, 0x83, 0x2e, 0x08, 0x9f, 0xf4, 0xdb, 0xa0, 0xa4, 0x12, 0xb5, 0x10, 0x1b, 0xca, 0x4b,
+        0xc7, 0x99,
+    ],
 ];
 
 /// Pre-resolve api.github.com before Landlock denies reads.
@@ -257,9 +294,67 @@ struct PinnedResolver {
     addrs: Vec<SocketAddr>,
 }
 
+/// Standard `WebPKI` validation, plus: the chain that validates must contain a
+/// pinned key.
 #[derive(Debug)]
 struct PinnedCertVerifier {
     inner: Arc<rustls::client::WebPkiServerVerifier>,
+    roots: Arc<rustls::RootCertStore>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+    pins: Vec<[u8; 32]>,
+}
+
+impl PinnedCertVerifier {
+    fn new(roots: rustls::RootCertStore, pins: &[[u8; 32]]) -> Result<Self> {
+        let roots = Arc::new(roots);
+        let provider = crate::tls::provider();
+        let algorithms = provider.signature_verification_algorithms;
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::clone(&roots),
+            provider,
+        )
+        .build()
+        .context("Failed to build WebPKI verifier")?;
+        Ok(Self {
+            inner,
+            roots,
+            algorithms,
+            pins: pins.to_vec(),
+        })
+    }
+}
+
+/// Whether a certification path that `webpki` has already validated goes
+/// through a pinned key: the leaf, an intermediate, or the trust anchor.
+///
+/// This must not look at the certificates the server sent. Those may include
+/// ones that have nothing to do with the leaf, and appending a public copy of a
+/// pinned certificate costs an attacker nothing.
+fn path_is_pinned(path: &webpki::VerifiedPath<'_>, pins: &[[u8; 32]]) -> bool {
+    let pinned = |spki: &[u8]| pins.contains(&Sha256::digest(spki).into());
+    pinned(&path.end_entity().subject_public_key_info())
+        || path
+            .intermediate_certificates()
+            .any(|cert| pinned(&cert.subject_public_key_info()))
+        || pinned(&der_sequence(&path.anchor().subject_public_key_info))
+}
+
+/// Trust anchors store the contents of `SubjectPublicKeyInfo`; pins are over the
+/// whole DER element, so put its header back.
+fn der_sequence(contents: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x30];
+    if let Ok(short) = u8::try_from(contents.len())
+        && short < 0x80
+    {
+        out.push(short);
+    } else {
+        let len = contents.len().to_be_bytes();
+        let len = &len[len.iter().take_while(|&&b| b == 0).count()..];
+        out.push(0x80 | u8::try_from(len.len()).unwrap_or(0x7f));
+        out.extend_from_slice(len);
+    }
+    out.extend_from_slice(contents);
+    out
 }
 
 impl ServerCertVerifier for PinnedCertVerifier {
@@ -271,7 +366,7 @@ impl ServerCertVerifier for PinnedCertVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        self.inner.verify_server_cert(
+        let verified = self.inner.verify_server_cert(
             end_entity,
             intermediates,
             server_name,
@@ -279,21 +374,30 @@ impl ServerCertVerifier for PinnedCertVerifier {
             now,
         )?;
 
-        let mut chain = Vec::with_capacity(intermediates.len() + 1);
-        chain.push(end_entity);
-        chain.extend(intermediates.iter());
-
-        if chain
-            .into_iter()
-            .filter_map(|cert| spki_hash(cert).ok())
-            .any(|hash| PINNED_SPKI_HASHES.contains(&hash))
-        {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General(format!(
-                "certificate chain for {server_name:?} did not match pinned SPKI set"
-            )))
-        }
+        // Search again for a valid path that goes through a pin. Several paths
+        // can validate, e.g. through a cross-signed root.
+        webpki::EndEntityCert::try_from(end_entity)
+            .and_then(|cert| {
+                cert.verify_for_usage(
+                    self.algorithms.all,
+                    &self.roots.roots,
+                    intermediates,
+                    now,
+                    webpki::KeyUsage::server_auth(),
+                    None,
+                    Some(&|path| {
+                        path_is_pinned(path, &self.pins)
+                            .then_some(())
+                            .ok_or(webpki::Error::UnknownIssuer)
+                    }),
+                )
+                .map(|_| verified)
+            })
+            .map_err(|_| {
+                rustls::Error::General(format!(
+                    "certificate chain for {server_name:?} did not match pinned SPKI set"
+                ))
+            })
     }
 
     fn verify_tls12_signature(
@@ -375,18 +479,12 @@ fn create_github_pinned_tls_config() -> Result<Arc<rustls::ClientConfig>> {
 
     let root_store: rustls::RootCertStore =
         webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-    let provider = crate::tls::provider();
-    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-        Arc::new(root_store),
-        Arc::clone(&provider),
-    )
-    .build()
-    .map_err(|e| crate::error::Error::new(format!("Failed to build WebPKI verifier: {e}")))?;
-    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+    let verifier = PinnedCertVerifier::new(root_store, PINNED_SPKI_HASHES)?;
+    let tls_config = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
         .with_safe_default_protocol_versions()
         .context("Failed to select TLS versions")?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { inner: verifier }))
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
 
     Ok(Arc::new(tls_config))
@@ -1107,7 +1205,9 @@ impl Api for Client {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::super::testing::certs::{self, Key};
     use super::*;
+    use rustls::pki_types::pem::PemObject as _;
 
     #[test]
     fn api_client_never_connects_to_another_host() {
@@ -1125,5 +1225,83 @@ mod tests {
             let err = agent.get(url).call().unwrap_err().to_string();
             assert!(err.contains("DNS denied"), "{url}: {err}");
         }
+    }
+
+    // ── Pinning ──
+
+    fn accepts(
+        roots: rustls::RootCertStore,
+        pins: &[[u8; 32]],
+        host: &str,
+        chain: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> bool {
+        PinnedCertVerifier::new(roots, pins)
+            .unwrap()
+            .verify_server_cert(
+                &chain[0],
+                &chain[1..],
+                &ServerName::try_from(host.to_string()).unwrap(),
+                &[],
+                now,
+            )
+            .is_ok()
+    }
+
+    /// The chains these hosts served on 2026-12-23.
+    #[test]
+    fn accepts_the_chains_github_serves() {
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_798_000_000));
+        for (host, pem) in [
+            (
+                "api.github.com",
+                include_str!("../../tests/fixtures/tls/api.github.com.pem"),
+            ),
+            (
+                "release-assets.githubusercontent.com",
+                include_str!("../../tests/fixtures/tls/release-assets.githubusercontent.com.pem"),
+            ),
+        ] {
+            let chain: Vec<_> = CertificateDer::pem_slice_iter(pem.as_bytes())
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            let roots = || webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+            assert!(
+                accepts(roots(), PINNED_SPKI_HASHES, host, &chain, now),
+                "{host}"
+            );
+            assert!(!accepts(roots(), &[], host, &chain, now), "{host}, no pins");
+        }
+    }
+
+    #[test]
+    fn a_pin_counts_only_on_the_path_that_validates() {
+        let host = "api.github.com";
+        let (root, intermediate, leaf, unrelated) = (
+            Key::new(false),
+            Key::new(false),
+            Key::new(false),
+            Key::new(false),
+        );
+        let root_cert = certs::certificate("root", &root, "root", &root, &[certs::is_ca()]);
+        let intermediate_cert =
+            certs::certificate("mid", &intermediate, "root", &root, &[certs::is_ca()]);
+        let leaf_cert =
+            certs::certificate("leaf", &leaf, "mid", &intermediate, &[certs::san_dns(host)]);
+        // A genuine certificate that has nothing to do with the leaf, which is
+        // all an attacker needs to have of a pinned CA.
+        let unrelated_cert =
+            certs::certificate("other", &unrelated, "other", &unrelated, &[certs::is_ca()]);
+        let chain = [leaf_cert, intermediate_cert, unrelated_cert].map(CertificateDer::from);
+        let pin = |key: &Key| [Sha256::digest(key.spki()).into()];
+        let accepts = |pins: &[[u8; 32]]| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(root_cert.clone())).unwrap();
+            accepts(roots, pins, host, &chain, UnixTime::now())
+        };
+        assert!(accepts(&pin(&leaf)), "leaf");
+        assert!(accepts(&pin(&intermediate)), "intermediate");
+        assert!(accepts(&pin(&root)), "trust anchor");
+        assert!(!accepts(&pin(&unrelated)), "unrelated certificate");
     }
 }
