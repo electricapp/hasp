@@ -202,6 +202,7 @@ runs:
       if: inputs.verify == 'sigstore' || inputs.verify == 'slsa'
       shell: bash
       env:
+        HASP_VERSION: ${{ inputs.version }}
         COSIGN_VERSION: ${{ inputs.cosign-version }}
         COSIGN_EXPECTED_HASH: ${{ inputs.cosign-hash }}
       run: |
@@ -220,11 +221,13 @@ runs:
         fi
         chmod +x "${TEMP}/cosign"
 
-        # Verify the hasp binary signature
+        # Anyone can get a Sigstore certificate, so the signature only means
+        # something if it came from hasp's release workflow, for this tag.
         echo "Verifying Sigstore signature..."
         "${TEMP}/cosign" verify-blob \
           --signature "${TEMP}/hasp.sig" \
           --certificate "${TEMP}/hasp.pem" \
+          --certificate-identity "https://github.com/electricapp/hasp/.github/workflows/release.yml@refs/tags/${HASP_VERSION}" \
           --certificate-oidc-issuer https://token.actions.githubusercontent.com \
           "${TEMP}/hasp"
 

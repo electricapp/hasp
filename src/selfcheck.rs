@@ -86,6 +86,7 @@ pub(crate) fn run() -> Result<()> {
             "  cosign verify-blob \\\n    \
              --signature https://github.com/{GITHUB_REPO}/releases/download/v{version}/{artifact}.sig \\\n    \
              --certificate https://github.com/{GITHUB_REPO}/releases/download/v{version}/{artifact}.pem \\\n    \
+             --certificate-identity https://github.com/{GITHUB_REPO}/.github/workflows/release.yml@refs/tags/v{version} \\\n    \
              --certificate-oidc-issuer https://token.actions.githubusercontent.com \\\n    \
              {artifact}"
         );
