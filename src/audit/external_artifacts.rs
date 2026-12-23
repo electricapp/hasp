@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use yaml_rust2::Yaml;
 
-use super::{AuditFinding, Severity, key_jobs, key_on, key_permissions, key_run, key_steps};
+use super::{AuditFinding, Check, Severity, key_jobs, key_on, key_permissions, key_run, key_steps};
 
 /// Patterns that flag third-party release-artifact downloads. These are
 /// deliberately conservative: we only match clearly-external URLs.
@@ -33,7 +33,10 @@ const EXTERNAL_DOWNLOAD_PATTERNS: &[(&str, &str)] = &[
     ("pip3 install https://", "pip3 install URL"),
     ("pip3 install git+https://", "pip3 install git+URL"),
     ("-m pip install https://", "python -m pip install URL"),
-    ("-m pip install git+https://", "python -m pip install git+URL"),
+    (
+        "-m pip install git+https://",
+        "python -m pip install git+URL",
+    ),
     ("npm install https://", "npm install URL"),
     ("npm install git+https://", "npm install git+URL"),
     ("npm install --registry ", "npm install --registry"),
@@ -172,6 +175,8 @@ pub(super) fn check_run_block(
     };
 
     findings.push(AuditFinding {
+        check: Check::ExternalArtifacts,
+        target: None,
         file: file.to_path_buf(),
         severity,
         title: format!("Unpinned external artifact download (`{label}`)"),

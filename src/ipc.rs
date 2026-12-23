@@ -1,4 +1,4 @@
-use crate::audit::{AuditFinding, Severity};
+use crate::audit::{AuditFinding, Check, Severity};
 use crate::error::{Context, Result, bail};
 use crate::github::{CompareResult, VerificationResult, VerificationStatus};
 use crate::scanner::{
@@ -81,6 +81,8 @@ pub(crate) fn write_scan_payload(mut writer: impl Write, payload: &ScanPayload) 
                 &f.title,
                 &f.detail,
                 if f.is_warning { "warn" } else { "deny" },
+                f.check.name(),
+                f.target.as_deref().unwrap_or(""),
             ],
         )?;
     }
@@ -137,8 +139,10 @@ pub(crate) fn read_scan_payload(mut reader: impl Read) -> Result<ScanPayload> {
                 });
             }
             "AUDIT" => {
-                ensure_len(&fields, 6, line_no + 2)?;
+                ensure_len(&fields, 8, line_no + 2)?;
                 payload.audit_findings.push(AuditFinding {
+                    check: parse_check(fields[6])?,
+                    target: decode_optional_string(fields[7])?,
                     file: decode_path(fields[1])?,
                     severity: parse_severity(fields[2])?,
                     title: decode_string(fields[3])?,
@@ -381,6 +385,8 @@ pub(crate) fn write_verification_results(
                 &f.title,
                 &f.detail,
                 if f.is_warning { "warn" } else { "deny" },
+                f.check.name(),
+                f.target.as_deref().unwrap_or(""),
             ],
         )?;
     }
@@ -457,8 +463,10 @@ pub(crate) fn read_verification_results(mut reader: impl Read) -> Result<VerifyP
                 results.push(VerificationResult { action_ref, status });
             }
             "PROVENANCE" => {
-                ensure_len(&fields, 6, line_no + 2)?;
+                ensure_len(&fields, 8, line_no + 2)?;
                 provenance_findings.push(AuditFinding {
+                    check: parse_check(fields[6])?,
+                    target: decode_optional_string(fields[7])?,
                     file: decode_path(fields[1])?,
                     severity: parse_severity(fields[2])?,
                     title: decode_string(fields[3])?,
@@ -792,6 +800,11 @@ const fn severity_token(severity: Severity) -> &'static str {
     }
 }
 
+fn parse_check(field: &str) -> Result<Check> {
+    let name = decode_string(field)?;
+    Check::from_name(&name).context(format!("Unknown check `{name}`"))
+}
+
 fn parse_severity(field: &str) -> Result<Severity> {
     match decode_string(field)?.as_str() {
         "critical" => Ok(Severity::Critical),
@@ -831,6 +844,8 @@ mod tests {
                 pin_kind: ContainerPinKind::Mutable,
             }],
             audit_findings: vec![AuditFinding {
+                check: Check::Permissions,
+                target: Some("owner/repo".into()),
                 file: PathBuf::from("/tmp/workflow.yml"),
                 severity: Severity::Critical,
                 title: "danger".into(),
@@ -900,6 +915,8 @@ mod tests {
 
         let provenance = vec![
             AuditFinding {
+                check: Check::Permissions,
+                target: Some("owner/repo".into()),
                 file: PathBuf::from(".github/workflows/ci.yml"),
                 severity: Severity::High,
                 title: "test provenance finding".into(),
@@ -907,6 +924,8 @@ mod tests {
                 is_warning: false,
             },
             AuditFinding {
+                check: Check::Permissions,
+                target: Some("owner/repo".into()),
                 file: PathBuf::from(".github/workflows/ci.yml"),
                 severity: Severity::Medium,
                 title: "test warning provenance finding".into(),

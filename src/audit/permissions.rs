@@ -2,7 +2,7 @@ use std::path::Path;
 use yaml_rust2::Yaml;
 
 use super::{
-    AuditFinding, Severity, key_jobs, key_permissions, key_persist_credentials, key_secrets,
+    AuditFinding, Check, Severity, key_jobs, key_permissions, key_persist_credentials, key_secrets,
     key_steps, key_uses, key_with,
 };
 
@@ -49,6 +49,8 @@ pub(super) fn check_permissions(
 
     if !has_top && (!saw_job || missing_job_permissions) {
         findings.push(AuditFinding {
+            check: Check::Permissions,
+            target: None,
             file: file.to_path_buf(),
             severity: Severity::Medium,
             title: "Missing top-level permissions block".to_string(),
@@ -78,6 +80,8 @@ pub(super) fn check_permissions_value(
         && s == "write-all"
     {
         findings.push(AuditFinding {
+            check: Check::Permissions,
+            target: None,
             file: file.to_path_buf(),
             severity: Severity::Critical,
             title: format!("write-all permissions at {context}"),
@@ -124,6 +128,8 @@ pub(super) fn check_permissions_value(
                 && perm_val.as_str() == Some(bad_level)
             {
                 findings.push(AuditFinding {
+                    check: Check::Permissions,
+                    target: None,
                     file: file.to_path_buf(),
                     severity: Severity::High,
                     title: format!("{context}: {scope}: {bad_level}"),
@@ -167,6 +173,8 @@ pub(super) fn check_secrets_inherit(
         if secrets_val.as_str() == Some("inherit") {
             let job_label = job_name.as_str().unwrap_or("<unnamed job>");
             findings.push(AuditFinding {
+                check: Check::SecretsInherit,
+                target: None,
                 file: file.to_path_buf(),
                 severity: Severity::High,
                 title: format!(
@@ -231,6 +239,8 @@ pub(super) fn check_checkout_persist_credentials(
 
             if !is_disabled {
                 findings.push(AuditFinding {
+                    check: Check::PersistCredentials,
+                    target: Some("actions/checkout".to_string()),
                     file: file.to_path_buf(),
                     severity: Severity::Medium,
                     title: "actions/checkout persists credentials on disk".to_string(),

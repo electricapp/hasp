@@ -14,8 +14,98 @@ use yaml_rust2::Yaml;
 
 // ─── Finding types ───────────────────────────────────────────────────────────
 
+/// The policy check a finding belongs to. Set where the finding is created, so
+/// suppressions and per-action levels never depend on the wording of a title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Check {
+    ExpressionInjection,
+    Permissions,
+    SecretExposure,
+    PrivilegedTriggers,
+    GithubEnvWrites,
+    SecretsInherit,
+    ContainsBypass,
+    PersistCredentials,
+    Typosquatting,
+    UntrustedSources,
+    CrossWorkflow,
+    Oidc,
+    ExternalArtifacts,
+    Reachability,
+    Signatures,
+    FreshCommit,
+    TagAgeGap,
+    RepoReputation,
+    RecentRepo,
+    Transitive,
+    HiddenExecution,
+    SlsaAttestation,
+}
+
+impl Check {
+    pub(crate) const ALL: &[Self] = &[
+        Self::ExpressionInjection,
+        Self::Permissions,
+        Self::SecretExposure,
+        Self::PrivilegedTriggers,
+        Self::GithubEnvWrites,
+        Self::SecretsInherit,
+        Self::ContainsBypass,
+        Self::PersistCredentials,
+        Self::Typosquatting,
+        Self::UntrustedSources,
+        Self::CrossWorkflow,
+        Self::Oidc,
+        Self::ExternalArtifacts,
+        Self::Reachability,
+        Self::Signatures,
+        Self::FreshCommit,
+        Self::TagAgeGap,
+        Self::RepoReputation,
+        Self::RecentRepo,
+        Self::Transitive,
+        Self::HiddenExecution,
+        Self::SlsaAttestation,
+    ];
+
+    /// Name used in `.hasp.yml` and on the IPC wire.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::ExpressionInjection => "expression-injection",
+            Self::Permissions => "permissions",
+            Self::SecretExposure => "secret-exposure",
+            Self::PrivilegedTriggers => "privileged-triggers",
+            Self::GithubEnvWrites => "github-env-writes",
+            Self::SecretsInherit => "secrets-inherit",
+            Self::ContainsBypass => "contains-bypass",
+            Self::PersistCredentials => "persist-credentials",
+            Self::Typosquatting => "typosquatting",
+            Self::UntrustedSources => "untrusted-sources",
+            Self::CrossWorkflow => "cross-workflow",
+            Self::Oidc => "oidc",
+            Self::ExternalArtifacts => "external-artifacts",
+            Self::Reachability => "reachability",
+            Self::Signatures => "signatures",
+            Self::FreshCommit => "fresh-commit",
+            Self::TagAgeGap => "tag-age-gap",
+            Self::RepoReputation => "repo-reputation",
+            Self::RecentRepo => "recent-repo",
+            Self::Transitive => "transitive",
+            Self::HiddenExecution => "hidden-execution",
+            Self::SlsaAttestation => "slsa-attestation",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.name() == name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuditFinding {
+    pub(crate) check: Check,
+    /// `owner/repo[/path]` of the action the finding is about, if any.
+    pub(crate) target: Option<String>,
     pub(crate) file: PathBuf,
     pub(crate) severity: Severity,
     pub(crate) title: String,

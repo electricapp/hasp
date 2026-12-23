@@ -1,4 +1,4 @@
-use crate::audit::{self, AuditFinding, Severity};
+use crate::audit::{self, AuditFinding, Check, Severity};
 use crate::scanner::RefKind;
 use std::collections::HashSet;
 use std::path::Path;
@@ -135,6 +135,8 @@ fn scan_transitive_recursive<A: Api + ?Sized>(
 
         if nested.ref_kind != RefKind::FullSha {
             ctx.findings.push(AuditFinding {
+                check: Check::Transitive,
+                target: Some(ctx.root.target.clone()),
                 file: ctx.root.file.to_path_buf(),
                 severity: Severity::High,
                 title: format!(
@@ -211,6 +213,8 @@ fn build_hidden_execution_finding(
     }
 
     Some(AuditFinding {
+        check: Check::HiddenExecution,
+        target: Some(target.clone()),
         file: file.to_path_buf(),
         severity,
         title: format!("Action `{target}` contains hidden execution paths"),

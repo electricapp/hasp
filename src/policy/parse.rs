@@ -1,10 +1,10 @@
+use crate::audit::Check;
 use crate::error::{Context, Result, bail};
 use yaml_rust2::Yaml;
 
 use super::{
-    ActionOverride, CheckConfig, CheckLevel, KNOWN_CHECK_NAMES, ListMode, ListOverride,
-    PartialCheckConfig, PartialProvenanceConfig, PinPolicy, ProvenanceCheckConfig, Suppression,
-    TrustConfig,
+    ActionOverride, CheckConfig, CheckLevel, ListMode, ListOverride, PartialCheckConfig,
+    PartialProvenanceConfig, PinPolicy, ProvenanceCheckConfig, Suppression, TrustConfig,
 };
 
 // ─── Duration parsing ────────────────────────────────────────────────────────
@@ -305,10 +305,14 @@ pub(super) fn parse_suppression(val: &Yaml) -> Result<Suppression> {
         .context("suppression requires `check` field")?
         .to_string();
 
-    if !KNOWN_CHECK_NAMES.contains(&check.as_str()) {
+    if Check::from_name(&check).is_none() {
         bail!(
             "Unknown check name `{check}` in suppression. Known checks: {}",
-            KNOWN_CHECK_NAMES.join(", ")
+            Check::ALL
+                .iter()
+                .map(|c| c.name())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
 

@@ -859,6 +859,8 @@ mod tests {
 
     fn finding(title: &str, file: &str, severity: Severity, is_warning: bool) -> AuditFinding {
         AuditFinding {
+            check: crate::audit::Check::Permissions,
+            target: None,
             file: PathBuf::from(file),
             severity,
             title: title.to_string(),
@@ -916,6 +918,8 @@ mod tests {
         let canonical_inside = canonical.join(".github/workflows/ci.yml");
 
         let mut findings = vec![AuditFinding {
+            check: crate::audit::Check::Permissions,
+            target: None,
             file: canonical_inside.clone(),
             severity: Severity::High,
             title: format!("flow from `{}`", canonical_inside.display()),

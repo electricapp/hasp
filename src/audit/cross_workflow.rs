@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use yaml_rust2::Yaml;
 
 use super::{
-    AuditFinding, Severity, find_expressions, key_if, key_jobs, key_on, key_permissions, key_run,
-    key_steps, key_uses, key_with,
+    AuditFinding, Check, Severity, find_expressions, key_if, key_jobs, key_on, key_permissions,
+    key_run, key_steps, key_uses, key_with,
 };
 
 // ─── Trigger classification ─────────────────────────────────────────────────
@@ -1031,6 +1031,8 @@ fn check_artifact_flow(graph: &Graph, findings: &mut Vec<AuditFinding>, is_warni
                     )
                 };
                 findings.push(AuditFinding {
+                    check: Check::CrossWorkflow,
+                    target: None,
                     file: sink.file.clone(),
                     severity,
                     title: format!(
@@ -1078,6 +1080,8 @@ fn check_unguarded_workflow_run(graph: &Graph, findings: &mut Vec<AuditFinding>,
 
         if no_allowlist && no_gate {
             findings.push(AuditFinding {
+                check: Check::CrossWorkflow,
+                target: None,
                 file: wf.file.clone(),
                 severity: Severity::High,
                 title: "workflow_run trigger without explicit source workflows or conclusion guard"
@@ -1098,6 +1102,8 @@ fn check_unguarded_workflow_run(graph: &Graph, findings: &mut Vec<AuditFinding>,
             });
         } else if no_allowlist {
             findings.push(AuditFinding {
+                check: Check::CrossWorkflow,
+                target: None,
                 file: wf.file.clone(),
                 severity: Severity::High,
                 title: "workflow_run trigger without explicit source workflows".to_string(),
@@ -1112,6 +1118,8 @@ fn check_unguarded_workflow_run(graph: &Graph, findings: &mut Vec<AuditFinding>,
             });
         } else if no_gate {
             findings.push(AuditFinding {
+                check: Check::CrossWorkflow,
+                target: None,
                 file: wf.file.clone(),
                 severity: Severity::High,
                 title: "workflow_run trigger without conclusion guard".to_string(),
@@ -1170,6 +1178,8 @@ fn check_workflow_run_event_taint(
 
         if tainted_upstream {
             findings.push(AuditFinding {
+                check: Check::CrossWorkflow,
+                target: None,
                 file: wf.file.clone(),
                 severity: Severity::High,
                 title: "Workflow reads attacker-controlled github.event.workflow_run fields"
@@ -1229,6 +1239,8 @@ fn check_workflow_run_checkout_taint(
             continue;
         }
         findings.push(AuditFinding {
+            check: Check::CrossWorkflow,
+            target: None,
             file: wf.file.clone(),
             severity: Severity::Critical,
             title: "Cross-workflow checkout of attacker-controlled ref in privileged sink"

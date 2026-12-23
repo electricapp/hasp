@@ -496,10 +496,10 @@ fn apply_suppressions(policy: &policy::Policy, findings: &mut Vec<audit::AuditFi
 
     let mut suppressed = 0_usize;
     findings.retain(|f| {
-        let check_name = policy::check_name_for_finding(&f.title);
-        // Audit findings don't carry structured owner/repo, so pass None.
-        // Suppression patterns of "*" will still match (broad suppression).
-        if policy.is_suppressed(check_name, None, &f.file).is_some() {
+        if policy
+            .is_suppressed(f.check, f.target.as_deref(), &f.file)
+            .is_some()
+        {
             suppressed += 1;
             false
         } else {

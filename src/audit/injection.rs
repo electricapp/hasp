@@ -2,8 +2,8 @@ use std::path::Path;
 use yaml_rust2::Yaml;
 
 use super::{
-    AuditFinding, Severity, find_expressions, injectable_contexts, key_jobs, key_name, key_run,
-    key_steps, key_with,
+    AuditFinding, Check, Severity, find_expressions, injectable_contexts, key_jobs, key_name,
+    key_run, key_steps, key_with,
 };
 
 // ─── Expression injection ────────────────────────────────────────────────────
@@ -95,6 +95,8 @@ pub(super) fn check_script_injection(
                     "Potential injection in action input"
                 };
                 findings.push(AuditFinding {
+                    check: Check::ExpressionInjection,
+                    target: None,
                     file: file.to_path_buf(),
                     severity,
                     title: format!("{kind} via ${{{{ {trimmed} }}}}"),
@@ -182,6 +184,8 @@ pub(super) fn check_github_env_writes(
                     };
 
                     findings.push(AuditFinding {
+                        check: Check::GithubEnvWrites,
+                        target: None,
                         file: file.to_path_buf(),
                         severity,
                         title: format!("Dangerous write to {target}"),

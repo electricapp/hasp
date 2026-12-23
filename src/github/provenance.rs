@@ -1,4 +1,4 @@
-use crate::audit::{self, AuditFinding, Severity};
+use crate::audit::{self, AuditFinding, Check, Severity};
 use crate::error::{Context, Result, bail};
 use crate::scanner::RefKind;
 use std::collections::{HashMap, HashSet};
@@ -163,6 +163,8 @@ fn check_provenance_with_api_at(
                 let age_seconds = age_since(now_seconds, created_seconds);
                 if (0..=30 * 24 * 60 * 60).contains(&age_seconds) {
                     findings.push(AuditFinding {
+                        check: Check::RecentRepo,
+                        target: Some(target.clone()),
                         file: result.action_ref.file.clone(),
                         severity: Severity::High,
                         title: format!("Recently created repository `{target}`"),
@@ -187,6 +189,8 @@ fn check_provenance_with_api_at(
 
                 if is_very_low_signal {
                     findings.push(AuditFinding {
+                        check: Check::RepoReputation,
+                        target: Some(target.clone()),
                         file: result.action_ref.file.clone(),
                         severity: Severity::High,
                         title: format!("Very low-signal repository `{target}`"),
@@ -203,6 +207,8 @@ fn check_provenance_with_api_at(
                     && stars < 10
                 {
                     findings.push(AuditFinding {
+                        check: Check::RepoReputation,
+                        target: Some(target.clone()),
                         file: result.action_ref.file.clone(),
                         severity: Severity::Medium,
                         title: format!("Low-reputation repository `{target}`"),
@@ -226,6 +232,8 @@ fn check_provenance_with_api_at(
                         "unreachable from"
                     };
                     findings.push(AuditFinding {
+                        check: Check::Reachability,
+                        target: Some(target.clone()),
                         file: result.action_ref.file.clone(),
                         severity: Severity::High,
                         title: format!(
@@ -243,6 +251,8 @@ fn check_provenance_with_api_at(
                 }
                 ReachabilityStatus::Ahead => {
                     findings.push(AuditFinding {
+                        check: Check::Reachability,
+                        target: Some(target.clone()),
                         file: result.action_ref.file.clone(),
                         severity: Severity::Medium,
                         title: format!(
@@ -262,6 +272,8 @@ fn check_provenance_with_api_at(
 
         if !provenance_config.signatures.is_off() && !snapshot.signed {
             findings.push(AuditFinding {
+                check: Check::Signatures,
+                target: Some(target.clone()),
                 file: result.action_ref.file.clone(),
                 severity: Severity::Medium,
                 title: format!("Unsigned commit {short_sha} in {target}"),
@@ -302,6 +314,8 @@ fn check_provenance_with_api_at(
                 let age_seconds = age_since(now_seconds, commit_seconds);
                 if (0..=7 * 24 * 60 * 60).contains(&age_seconds) {
                     findings.push(AuditFinding {
+                        check: Check::FreshCommit,
+                        target: Some(target.clone()),
                         file: result.action_ref.file.clone(),
                         severity: Severity::Medium,
                         title: format!("Very fresh commit {short_sha} in {target}"),
@@ -346,6 +360,8 @@ fn check_provenance_with_api_at(
                     let lag = age_since(tag_seconds, commit_seconds);
                     if lag > 365 * 24 * 60 * 60 {
                         findings.push(AuditFinding {
+                            check: Check::TagAgeGap,
+                            target: Some(target.clone()),
                             file: result.action_ref.file.clone(),
                             severity: Severity::Critical,
                             title: format!(
@@ -365,6 +381,8 @@ fn check_provenance_with_api_at(
                         });
                     } else if lag > 90 * 24 * 60 * 60 {
                         findings.push(AuditFinding {
+                            check: Check::TagAgeGap,
+                            target: Some(target.clone()),
                             file: result.action_ref.file.clone(),
                             severity: Severity::High,
                             title: format!(
@@ -401,6 +419,8 @@ fn check_provenance_with_api_at(
                 ),
                 SlsaCheckOutcome::ParseFailed(e) => {
                     findings.push(AuditFinding {
+                        check: Check::SlsaAttestation,
+                        target: Some(target.clone()),
                         file: result.action_ref.file.clone(),
                         severity: Severity::Medium,
                         title: format!("SLSA attestation for {target} could not be parsed"),
@@ -416,6 +436,8 @@ fn check_provenance_with_api_at(
                     if !audit::is_trusted_owner(&result.action_ref.owner) =>
                 {
                     findings.push(AuditFinding {
+                        check: Check::SlsaAttestation,
+                        target: Some(target.clone()),
                         file: result.action_ref.file.clone(),
                         severity: Severity::Medium,
                         title: format!("No SLSA attestation published for {target}"),
@@ -473,7 +495,9 @@ fn emit_slsa_finding(
             slsa_subject_mismatch_finding(&file, target, short_sha, observed, false),
         ),
         AttestationVerdict::Unsigned { reason } => {
-            findings.push(slsa_unsigned_finding(&file, target, short_sha, reason, is_warning));
+            findings.push(slsa_unsigned_finding(
+                &file, target, short_sha, reason, is_warning,
+            ));
         }
         AttestationVerdict::IdentityMismatch {
             subject_uri,
@@ -505,6 +529,8 @@ fn slsa_untrusted_issuer_finding(
     is_warning: bool,
 ) -> AuditFinding {
     AuditFinding {
+        check: Check::SlsaAttestation,
+        target: Some(target.to_string()),
         file: file.to_path_buf(),
         severity: Severity::High,
         title: format!("SLSA attestation for {target} issued by non-Fulcio CA"),
@@ -527,6 +553,8 @@ fn slsa_signature_invalid_finding(
     is_warning: bool,
 ) -> AuditFinding {
     AuditFinding {
+        check: Check::SlsaAttestation,
+        target: Some(target.to_string()),
         file: file.to_path_buf(),
         severity: Severity::Critical,
         title: format!("SLSA attestation for {target} has invalid DSSE signature"),
@@ -548,6 +576,8 @@ fn slsa_chain_invalid_finding(
     is_warning: bool,
 ) -> AuditFinding {
     AuditFinding {
+        check: Check::SlsaAttestation,
+        target: Some(target.to_string()),
         file: file.to_path_buf(),
         severity: Severity::Critical,
         title: format!("SLSA attestation for {target} cert chain is invalid"),
@@ -570,9 +600,13 @@ fn slsa_unsigned_finding(
     is_warning: bool,
 ) -> AuditFinding {
     AuditFinding {
+        check: Check::SlsaAttestation,
+        target: Some(target.to_string()),
         file: file.to_path_buf(),
         severity: Severity::High,
-        title: format!("SLSA attestation for {target} is present but not cryptographically verified"),
+        title: format!(
+            "SLSA attestation for {target} is present but not cryptographically verified"
+        ),
         detail: format!(
             "An attestation exists for {short_sha} in {target} and binds the subject and \
              builder, but {reason}. hasp will NOT report this as verified: an unsigned \
@@ -592,6 +626,8 @@ fn slsa_identity_mismatch_finding(
     is_warning: bool,
 ) -> AuditFinding {
     AuditFinding {
+        check: Check::SlsaAttestation,
+        target: Some(target.to_string()),
         file: file.to_path_buf(),
         severity: Severity::High,
         title: format!("SLSA attestation for {target} signed by an unexpected identity"),
@@ -615,6 +651,8 @@ fn slsa_subject_mismatch_finding(
     is_warning: bool,
 ) -> AuditFinding {
     AuditFinding {
+        check: Check::SlsaAttestation,
+        target: Some(target.to_string()),
         file: file.to_path_buf(),
         severity: Severity::Critical,
         title: format!("SLSA attestation for {target} does not bind to pinned SHA"),
@@ -636,6 +674,8 @@ fn slsa_untrusted_builder_finding(
     is_warning: bool,
 ) -> AuditFinding {
     AuditFinding {
+        check: Check::SlsaAttestation,
+        target: Some(target.to_string()),
         file: file.to_path_buf(),
         severity: Severity::High,
         title: format!("SLSA attestation for {target} signed by untrusted builder"),
@@ -657,6 +697,8 @@ fn slsa_unknown_predicate_finding(
     is_warning: bool,
 ) -> AuditFinding {
     AuditFinding {
+        check: Check::SlsaAttestation,
+        target: Some(target.to_string()),
         file: file.to_path_buf(),
         severity: Severity::Medium,
         title: format!("SLSA attestation for {target} uses unknown predicate type"),
@@ -677,6 +719,8 @@ fn slsa_malformed_finding(
     is_warning: bool,
 ) -> AuditFinding {
     AuditFinding {
+        check: Check::SlsaAttestation,
+        target: Some(target.to_string()),
         file: file.to_path_buf(),
         severity: Severity::Medium,
         title: format!("SLSA attestation for {target} is malformed"),
@@ -730,6 +774,8 @@ fn build_commit_age_policy_finding(
     };
 
     Some(AuditFinding {
+        check: Check::FreshCommit,
+        target: Some(target.clone()),
         file: result.action_ref.file.clone(),
         severity,
         title: format!("Pinned commit {short_sha} in {target} is newer than policy"),

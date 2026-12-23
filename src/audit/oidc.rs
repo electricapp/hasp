@@ -10,7 +10,9 @@ use yaml_rust2::Yaml;
 
 use crate::oidc::{GlobToken, OidcAcceptance, SubKind, SubPattern};
 
-use super::{AuditFinding, Severity, key_jobs, key_on, key_permissions, key_steps, key_uses};
+use super::{
+    AuditFinding, Check, Severity, key_jobs, key_on, key_permissions, key_steps, key_uses,
+};
 
 /// Per-workflow facts relevant to OIDC audit.
 #[allow(clippy::struct_excessive_bools)] // trigger/permission flags are inherently boolean
@@ -204,6 +206,8 @@ fn check_missing_audience(
         let wildcard_aud = acc.audiences.iter().any(|a| a.contains('*'));
         if acc.audiences.is_empty() || wildcard_aud {
             findings.push(AuditFinding {
+                check: Check::Oidc,
+                target: None,
                 file: acc.file.clone(),
                 severity: Severity::Medium,
                 title: format!("OIDC trust policy ({}) accepts any audience", acc.provider),
@@ -228,6 +232,7 @@ fn check_missing_audience(
 
 /// Check: trust policy sub pattern accepts broader identities than any
 /// workflow actually produces (over-broad repo pattern, unused env, etc.).
+#[allow(clippy::too_many_lines)]
 fn check_pattern_breadth(
     acceptances: &[OidcAcceptance],
     facts: &[OidcWorkflowFacts],
@@ -241,6 +246,8 @@ fn check_pattern_breadth(
         for sp in &acc.sub_patterns {
             if sub_is_universal(sp) {
                 findings.push(AuditFinding {
+                    check: Check::Oidc,
+                    target: None,
                     file: acc.file.clone(),
                     severity: Severity::High,
                     title: format!(
@@ -264,6 +271,8 @@ fn check_pattern_breadth(
             // Repo wildcard (`repo:org/*:*` or `repo:*:*`)
             if sp.repo.contains_wildcard() {
                 findings.push(AuditFinding {
+                    check: Check::Oidc,
+                    target: None,
                     file: acc.file.clone(),
                     severity: Severity::High,
                     title: format!(
@@ -289,6 +298,8 @@ fn check_pattern_breadth(
                 && oidc_workflows.iter().all(|f| f.environments.is_empty())
             {
                 findings.push(AuditFinding {
+                    check: Check::Oidc,
+                    target: None,
                     file: acc.file.clone(),
                     severity: Severity::Medium,
                     title: format!(
@@ -318,6 +329,8 @@ fn check_pattern_breadth(
                     .all(|f| !f.pr_triggered && !f.branches.is_empty())
             {
                 findings.push(AuditFinding {
+                    check: Check::Oidc,
+                    target: None,
                     file: acc.file.clone(),
                     severity: Severity::High,
                     title: format!(
@@ -417,6 +430,8 @@ fn emit_pr_ref_finding(
         )
     };
     findings.push(AuditFinding {
+        check: Check::Oidc,
+        target: None,
         file: acc.file.clone(),
         severity: Severity::High,
         title,
@@ -439,6 +454,8 @@ fn check_pull_request_target_with_oidc(
     for f in facts {
         if f.pr_target_triggered && f.uses_oidc {
             findings.push(AuditFinding {
+                check: Check::Oidc,
+                target: None,
                 file: f.file.clone(),
                 severity: Severity::High,
                 title: "pull_request_target with id-token: write".to_string(),
@@ -476,6 +493,8 @@ fn check_oidc_without_trust_policy(
         return;
     };
     findings.push(AuditFinding {
+        check: Check::Oidc,
+        target: None,
         file: culprit.file.clone(),
         severity: Severity::Medium,
         title: "OIDC trust policy not configured".to_string(),

@@ -3,8 +3,8 @@ use std::sync::OnceLock;
 use yaml_rust2::Yaml;
 
 use super::{
-    AuditFinding, Severity, find_expressions, key_if, key_jobs, key_on, key_ref, key_repository,
-    key_steps, key_uses, key_with, lines,
+    AuditFinding, Check, Severity, find_expressions, key_if, key_jobs, key_on, key_ref,
+    key_repository, key_steps, key_uses, key_with, lines,
 };
 
 // ─── Privileged trigger + checkout detection ─────────────────────────────
@@ -98,6 +98,8 @@ pub(super) fn check_privileged_triggers(
                     let trimmed = expr.trim();
                     if patterns.iter().any(|pattern| trimmed.contains(pattern)) {
                         findings.push(AuditFinding {
+                            check: Check::PrivilegedTriggers,
+                            target: None,
                             file: file.to_path_buf(),
                             severity: Severity::Critical,
                             title: format!(
@@ -206,6 +208,8 @@ pub(super) fn check_contains_bypass(
     for ctx in ATTACKER_CONTROLLED_CONTAINS_CONTEXTS {
         if lower.contains(ctx) && lower.contains("contains(") {
             findings.push(AuditFinding {
+                check: Check::ContainsBypass,
+                target: None,
                 file: file.to_path_buf(),
                 severity: Severity::High,
                 title: "Bypassable `contains()` check on attacker-controlled input".to_string(),

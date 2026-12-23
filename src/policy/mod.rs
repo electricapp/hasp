@@ -4,35 +4,10 @@ use parse::{
     parse_trust_config,
 };
 
+use crate::audit::Check;
 use crate::error::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use yaml_rust2::{Yaml, YamlLoader};
-
-/// All recognized check names in the policy schema.
-pub(super) const KNOWN_CHECK_NAMES: &[&str] = &[
-    "expression-injection",
-    "permissions",
-    "secret-exposure",
-    "privileged-triggers",
-    "github-env-writes",
-    "secrets-inherit",
-    "contains-bypass",
-    "persist-credentials",
-    "typosquatting",
-    "untrusted-sources",
-    "cross-workflow",
-    "oidc",
-    "external-artifacts",
-    "reachability",
-    "signatures",
-    "fresh-commit",
-    "tag-age-gap",
-    "repo-reputation",
-    "recent-repo",
-    "transitive",
-    "hidden-execution",
-    "slsa-attestation",
-];
 
 // ─── Check level ─────────────────────────────────────────────────────────────
 
@@ -510,20 +485,17 @@ impl Policy {
     /// missing permissions). When `None`, a suppression pattern of `"*"` matches.
     pub(crate) fn is_suppressed(
         &self,
-        check: &str,
+        check: Check,
         action_target: Option<&str>,
         file: &Path,
     ) -> Option<&str> {
         for s in &self.suppressions {
-            if s.check != check {
+            if s.check != check.name() {
                 continue;
             }
-            // Match the action pattern
-            let pattern_matches = action_target.map_or_else(
-                // No action context: only broad patterns ("*", "*/*") match
-                || s.pattern == "*" || s.pattern == "*/*",
-                |target| glob_match(&s.pattern, target),
-            );
+            // `*` and `*/*` cover every finding, with or without an action.
+            let pattern_matches = matches!(s.pattern.as_str(), "*" | "*/*")
+                || action_target.is_some_and(|target| glob_match(&s.pattern, target));
             if !pattern_matches {
                 continue;
             }
@@ -1124,137 +1096,6 @@ const fn set_all_checks_deny(checks: &mut CheckConfig) {
     checks.provenance.slsa_attestation = CheckLevel::Deny;
 }
 
-/// Map a finding title to its policy check name for suppression matching.
-///
-/// More specific patterns are checked first to prevent false matches. Where
-/// possible, `starts_with` is preferred over `contains` to reduce ambiguity.
-pub(crate) fn check_name_for_finding(title: &str) -> &'static str {
-    // ── Most-specific patterns first ────────────────────────────────────
-
-    // Cross-workflow: "Cross-workflow artifact flow ...", "workflow_run trigger
-    // without ...", "Workflow reads attacker-controlled github.event.workflow_run ..."
-    if title.starts_with("Cross-workflow")
-        || title.starts_with("workflow_run trigger")
-        || title.contains("github.event.workflow_run")
-    {
-        return "cross-workflow";
-    }
-
-    // OIDC: "OIDC trust policy (aws/gcp/azure) ..."
-    if title.starts_with("OIDC trust policy") {
-        return "oidc";
-    }
-
-    // External artifacts: "Unpinned external artifact download ..."
-    if title.starts_with("Unpinned external artifact download") {
-        return "external-artifacts";
-    }
-
-    // "Privileged checkout of attacker code in ..."
-    if title.starts_with("Privileged checkout") {
-        return "privileged-triggers";
-    }
-
-    // "Dangerous write to $GITHUB_ENV" / "Dangerous write to $GITHUB_PATH"
-    if title.starts_with("Dangerous write to GITHUB_")
-        || title.starts_with("Dangerous write to $GITHUB_")
-    {
-        return "github-env-writes";
-    }
-
-    // "Reusable workflow call uses `secrets: inherit` in job ..."
-    if title.contains("secrets: inherit") {
-        return "secrets-inherit";
-    }
-
-    // "Bypassable `contains()` check on attacker-controlled input"
-    if title.contains("contains()") {
-        return "contains-bypass";
-    }
-
-    // "actions/checkout persists credentials on disk"
-    if title.contains("persists credentials") {
-        return "persist-credentials";
-    }
-
-    // "Possible typosquatting of popular action `...`"
-    if title.starts_with("Possible typosquatting") {
-        return "typosquatting";
-    }
-
-    // "Unverified action source: ..."
-    if title.starts_with("Unverified action source") {
-        return "untrusted-sources";
-    }
-
-    // "Recently created repository `...`"
-    if title.starts_with("Recently created repository") {
-        return "recent-repo";
-    }
-
-    // "Tag `...` may have been retroactively applied to an old commit in ..."
-    if title.contains("retroactively") {
-        return "tag-age-gap";
-    }
-
-    // "Very fresh commit ... in ..." / "... newer than policy"
-    if title.starts_with("Very fresh commit") || title.contains("newer than policy") {
-        return "fresh-commit";
-    }
-
-    // "Unsigned commit ... in ..."
-    if title.starts_with("Unsigned") {
-        return "signatures";
-    }
-
-    // "Commit ... is unreachable/diverged/ahead of ... default branch"
-    if title.starts_with("Commit") && title.contains("default branch") {
-        return "reachability";
-    }
-
-    // "Very low-signal repository ..." / "Low-reputation repository ..."
-    if title.contains("low-signal") || title.starts_with("Low-reputation") {
-        return "repo-reputation";
-    }
-
-    // "Mutable transitive dependency ..." / "Transitive ..."
-    if title.contains("transitive") || title.starts_with("Transitive") {
-        return "transitive";
-    }
-
-    // "Action `...` contains hidden execution paths"
-    if title.contains("hidden execution") {
-        return "hidden-execution";
-    }
-
-    // SLSA attestation: "No SLSA attestation ...", "SLSA attestation tampered",
-    // "SLSA attestation signed by untrusted builder", etc.
-    if title.contains("SLSA attestation") {
-        return "slsa-attestation";
-    }
-
-    // ── Broader patterns (checked after specific ones) ──────────────────
-
-    // "Script injection via ..." / "Potential injection in action input via ..."
-    if title.contains("injection") {
-        return "expression-injection";
-    }
-
-    // "High-risk secret exposure to ..." / "Secrets visible to ..."
-    if title.starts_with("High-risk secret exposure") || title.starts_with("Secrets visible") {
-        return "secret-exposure";
-    }
-
-    // "Missing top-level permissions block" / "write-all permissions at ..."
-    // / "...: ...: write" (granular permission findings, e.g.
-    // "jobs.release: contents: write")
-    if title.contains("permissions") || title.contains("write-all") || title.ends_with(": write") {
-        return "permissions";
-    }
-
-    "unknown"
-}
-
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1421,7 +1262,7 @@ ignore:
         assert!(
             policy
                 .is_suppressed(
-                    "persist-credentials",
+                    Check::PersistCredentials,
                     Some("actions/checkout"),
                     Path::new("any.yml")
                 )
@@ -1430,7 +1271,7 @@ ignore:
         assert!(
             policy
                 .is_suppressed(
-                    "persist-credentials",
+                    Check::PersistCredentials,
                     Some("other/repo"),
                     Path::new("any.yml")
                 )
@@ -1438,12 +1279,12 @@ ignore:
         );
         assert!(
             policy
-                .is_suppressed("expression-injection", None, Path::new("ci.yml"))
+                .is_suppressed(Check::ExpressionInjection, None, Path::new("ci.yml"))
                 .is_some()
         );
         assert!(
             policy
-                .is_suppressed("expression-injection", None, Path::new("other.yml"))
+                .is_suppressed(Check::ExpressionInjection, None, Path::new("other.yml"))
                 .is_none()
         );
     }
@@ -1786,7 +1627,7 @@ jobs:
 
             // Apply suppressions
             findings.retain(|f| {
-                let check_name = check_name_for_finding(&f.title);
+                let check_name = f.check;
                 policy.is_suppressed(check_name, None, &f.file).is_none()
             });
 
@@ -2011,7 +1852,7 @@ jobs:
             // Now apply suppressions - persist-credentials for ci.yml should be removed
             let before = findings.len();
             findings.retain(|f| {
-                let cn = check_name_for_finding(&f.title);
+                let cn = f.check;
                 policy.is_suppressed(cn, None, &f.file).is_none()
             });
             assert!(

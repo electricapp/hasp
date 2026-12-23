@@ -3,8 +3,9 @@ use std::path::Path;
 use yaml_rust2::Yaml;
 
 use super::{
-    AuditFinding, Severity, find_expressions, high_impact_secret_hints, is_privileged_action,
-    is_trusted_owner, key_env, key_jobs, key_name, key_steps, key_uses, key_with, popular_actions,
+    AuditFinding, Check, Severity, find_expressions, high_impact_secret_hints,
+    is_privileged_action, is_trusted_owner, key_env, key_jobs, key_name, key_steps, key_uses,
+    key_with, popular_actions,
 };
 
 // ─── Untrusted sources ───────────────────────────────────────────────────────
@@ -22,6 +23,8 @@ pub(crate) fn check_untrusted_sources(
         }
         if !super::is_trusted_owner_in(&r.owner, effective_owners) {
             findings.push(AuditFinding {
+                check: Check::UntrustedSources,
+                target: Some(format!("{}/{}", r.owner, r.repo)),
                 file: r.file.clone(),
                 severity: Severity::Medium,
                 title: format!("Unverified action source: {}/{}", r.owner, r.repo),
@@ -92,6 +95,8 @@ pub(super) fn check_typosquatting(
 
         if let Some((severity, popular)) = best_match {
             findings.push(AuditFinding {
+                check: Check::Typosquatting,
+                target: Some(action_ref.target()),
                 file: action_ref.file.clone(),
                 severity,
                 title: format!("Possible typosquatting of popular action `{popular}`"),
@@ -208,6 +213,8 @@ pub(super) fn check_secret_exposure(
             };
 
             findings.push(AuditFinding {
+                check: Check::SecretExposure,
+                target: Some(format!("{}/{}", action.owner, action.repo)),
                 file: file.to_path_buf(),
                 severity,
                 title,

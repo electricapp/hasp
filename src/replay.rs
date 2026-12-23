@@ -494,7 +494,7 @@ jobs:
 
     #[test]
     fn counting_by_severity_tallies_correctly() {
-        use crate::audit::{AuditFinding, Severity};
+        use crate::audit::{AuditFinding, Check, Severity};
         let hits = vec![
             HistoricalHit {
                 sha: "a".repeat(40),
@@ -502,6 +502,8 @@ jobs:
                 file: PathBuf::from("ci.yml"),
                 findings: vec![
                     AuditFinding {
+                        check: Check::Permissions,
+                        target: None,
                         file: PathBuf::from("ci.yml"),
                         severity: Severity::Critical,
                         title: "crit".into(),
@@ -509,6 +511,8 @@ jobs:
                         is_warning: false,
                     },
                     AuditFinding {
+                        check: Check::Permissions,
+                        target: None,
                         file: PathBuf::from("ci.yml"),
                         severity: Severity::Medium,
                         title: "med".into(),
@@ -522,6 +526,8 @@ jobs:
                 date: "2025-01-02".into(),
                 file: PathBuf::from("ci.yml"),
                 findings: vec![AuditFinding {
+                    check: Check::Permissions,
+                    target: None,
                     file: PathBuf::from("ci.yml"),
                     severity: Severity::High,
                     title: "high".into(),
