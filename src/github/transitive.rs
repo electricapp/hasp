@@ -1,6 +1,6 @@
 use crate::audit::{AuditFinding, Check, Severity, TrustLists};
 use crate::policy::CheckLevel;
-use crate::scanner::RefKind;
+use crate::scanner::{RefKind, UsesRef, parse_uses};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use yaml_rust2::Yaml;
@@ -428,67 +428,42 @@ struct RemoteActionUse {
     target: String,
 }
 
+/// The action a nested step uses, or `None` for images and local paths.
 fn parse_remote_action_use(uses: &str) -> Option<RemoteActionUse> {
-    if uses.starts_with("docker://") || uses.starts_with("./") || uses.starts_with("../") {
-        return None;
-    }
-
-    let at = uses.find('@')?;
-    let repo_part = &uses[..at];
-    let ref_str = &uses[at + 1..];
-    if ref_str.is_empty()
-        || ref_str.contains("..")
-        || ref_str.contains('\\')
-        || ref_str.starts_with('/')
-    {
-        return None;
-    }
-
-    let mut segments = repo_part.splitn(3, '/');
-    let owner = segments.next()?.trim();
-    let repo = segments.next()?.trim();
-    if owner.is_empty() || repo.is_empty() {
-        return None;
-    }
-
-    let path = segments
-        .next()
-        .map(str::trim)
-        .filter(|path| !path.is_empty());
-    if let Some(path) = path
-        && (path.starts_with(".github/workflows/") || path.starts_with("./.github/workflows/"))
-        && (Path::new(path)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")))
-    {
-        return None;
-    }
-
-    let ref_kind = if ref_str.len() == 40 && ref_str.bytes().all(|b| b.is_ascii_hexdigit()) {
-        RefKind::FullSha
-    } else {
-        RefKind::Mutable
+    let (owner, repo, path, git_ref) = match parse_uses(uses) {
+        UsesRef::Docker(_) | UsesRef::Local(_) => return None,
+        UsesRef::Remote(action) => (action.owner, action.repo, action.path, action.git_ref),
+        // Not a pin that can be followed, so report it as a mutable one.
+        UsesRef::Unrecognized(_) => {
+            return Some(RemoteActionUse {
+                owner: String::new(),
+                repo: String::new(),
+                path: None,
+                ref_str: String::new(),
+                ref_kind: RefKind::Mutable,
+                original: uses.to_string(),
+                target: uses.to_string(),
+            });
+        }
     };
-    let target = path.map_or_else(
-        || format!("{owner}/{repo}"),
-        |path| format!("{owner}/{repo}/{path}"),
-    );
-
-    // Normalize SHA hex to lowercase for consistent cache lookups
-    let normalized_ref = if ref_kind == RefKind::FullSha {
-        ref_str.to_ascii_lowercase()
-    } else {
-        ref_str.to_string()
-    };
-
+    let is_sha = git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit());
     Some(RemoteActionUse {
+        target: format_action_target(owner, repo, path.as_deref()),
         owner: owner.to_string(),
         repo: repo.to_string(),
-        path: path.map(str::to_string),
-        ref_str: normalized_ref,
-        ref_kind,
+        path,
+        // Lowercase SHAs for consistent cache lookups
+        ref_str: if is_sha {
+            git_ref.to_ascii_lowercase()
+        } else {
+            git_ref.to_string()
+        },
+        ref_kind: if is_sha {
+            RefKind::FullSha
+        } else {
+            RefKind::Mutable
+        },
         original: uses.to_string(),
-        target,
     })
 }
 
@@ -544,6 +519,23 @@ mod tests {
             scan(&api, &[verified("actions/checkout", 'a')], [DENY, DENY]),
             ["deny: Mutable transitive dependency `evilcorp/pwn` in actions/checkout"]
         );
+    }
+
+    #[test]
+    fn odd_spellings_of_nested_actions_are_not_skipped() {
+        for (uses, target) in [
+            ("evilcorp//pwn@main", "evilcorp/pwn"),
+            ("evilcorp/pwn/sub/@main", "evilcorp/pwn/sub"),
+            ("evilcorp/pwn/my dir@main", "evilcorp/pwn/my dir@main"),
+        ] {
+            let api = api(&[("actions/checkout", 'a', &[uses.into()])]);
+            assert_eq!(
+                scan(&api, &[verified("actions/checkout", 'a')], [DENY, DENY]),
+                [format!(
+                    "deny: Mutable transitive dependency `{target}` in actions/checkout"
+                )]
+            );
+        }
     }
 
     #[test]
