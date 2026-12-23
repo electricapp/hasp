@@ -113,12 +113,7 @@ fn audit_historical_content(
     file: &Path,
     policy: &Policy,
 ) -> Option<Vec<AuditFinding>> {
-    let doc = scanner::load_yaml_guarded(content).ok()?.into_iter().next();
-    let Some(doc) = doc else {
-        return Some(Vec::new()); // empty file
-    };
-    // Extract refs from the already-parsed doc to avoid re-parsing the file.
-    let refs = scanner::extract_action_refs_from_doc(content, &doc, file);
+    let (doc, refs) = scanner::parse_workflow(content, file).ok()?;
     let docs = [(file.to_path_buf(), doc)];
     let (checks, trust) = (policy.scan_checks(), policy.trust_lists());
     let mut findings = audit::run(&docs, &refs, &[], &checks, &trust);
@@ -508,6 +503,22 @@ jobs:
             findings.iter().any(|f| f.title.contains("injection")),
             "expected injection finding, got: {findings:?}"
         );
+    }
+
+    #[test]
+    fn historical_audit_sees_actions_that_were_not_pinned() {
+        let yaml = "on: push\npermissions: {}\njobs:\n  a:\n    strategy:\n      matrix:\n        \
+                    os: [\n        x\n        ]\n    steps:\n      - uses: action/checkout@v4\n";
+        let policy = Policy::default();
+        let findings = audit_historical_content(yaml, Path::new("ci.yml"), &policy).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.check == audit::Check::Typosquatting),
+            "{findings:?}"
+        );
+        let empty = audit_historical_content("", Path::new("ci.yml"), &policy);
+        assert_eq!(empty.map(|f| f.len()), Some(0));
     }
 
     #[test]

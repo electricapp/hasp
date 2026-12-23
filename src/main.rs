@@ -539,7 +539,7 @@ fn compute_diff_base_changes(
             continue;
         };
 
-        let Ok(old_refs) = scanner::extract_action_refs_from_content(&old_content, file) else {
+        let Ok((_, old_refs)) = scanner::parse_workflow(&old_content, file) else {
             continue;
         };
 

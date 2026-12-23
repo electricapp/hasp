@@ -362,7 +362,7 @@ fn walk_yaml(content: &str) -> Result<VersionComments> {
         if parent.at_uses
             && let Some(uses) = visible
             && let Some(version) = finder
-                .after(marker.index())
+                .after(marker.line(), marker.col())
                 .and_then(extract_version_from_comment)
         {
             comments.add(uses, version);
@@ -385,34 +385,57 @@ fn walk_yaml(content: &str) -> Result<VersionComments> {
 
 // ─── Version comments ────────────────────────────────────────────────────────
 
-/// Finds the YAML comment on the line of a given position.
+/// Finds the YAML comment that follows a position on its line.
+///
+/// Positions are a line and a column. The parser also gives an index, but that
+/// counts characters in some places and bytes in others.
 struct CommentFinder<'c> {
-    content: &'c str,
-    /// Range already searched, and the comment found at its end, if any. Many
-    /// values can share a long line; this keeps the search linear.
+    lines: Vec<&'c str>,
+    /// The last position asked for, and its byte offset in the line. Positions
+    /// mostly come in order, which keeps this linear for one long line.
+    line: usize,
+    column: usize,
+    offset: usize,
+    /// Bytes of the line already searched, and the comment at their end, if any.
     searched: std::ops::Range<usize>,
     found: Option<&'c str>,
 }
 
 impl<'c> CommentFinder<'c> {
-    const fn new(content: &'c str) -> Self {
+    fn new(content: &'c str) -> Self {
+        // YAML ends a line at `\n`, `\r\n` or a single `\r`.
+        let lines = content
+            .split('\n')
+            .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
+            .collect();
         Self {
-            content,
+            lines,
+            line: 0,
+            column: 0,
+            offset: 0,
             searched: 0..0,
             found: None,
         }
     }
 
-    fn after(&mut self, position: usize) -> Option<&'c str> {
-        if !self.searched.contains(&position) {
-            let line = self.content.get(position..)?.lines().next()?;
+    /// `line` counts from 1, `column` from 0 and in characters.
+    fn after(&mut self, line: usize, column: usize) -> Option<&'c str> {
+        let text = *self.lines.get(line.checked_sub(1)?)?;
+        if line != self.line || column < self.column {
+            (self.line, self.column, self.offset) = (line, 0, 0);
+            self.searched = 0..0;
+        }
+        let passed = text[self.offset..].chars().take(column - self.column);
+        self.offset += passed.map(char::len_utf8).sum::<usize>();
+        self.column = column;
+        if !self.searched.contains(&self.offset) {
             // `#` starts a comment only after white space.
-            let start = line
+            let start = text[self.offset..]
                 .match_indices('#')
-                .map(|(index, _)| index)
-                .find(|&index| line[..index].ends_with([' ', '\t']));
-            self.searched = position..position + start.unwrap_or(line.len());
-            self.found = start.map(|index| line[index + 1..].trim());
+                .map(|(index, _)| self.offset + index)
+                .find(|&index| text[..index].ends_with([' ', '\t']));
+            self.searched = self.offset..start.unwrap_or(text.len());
+            self.found = start.map(|index| text[index + 1..].trim());
         }
         self.found
     }
@@ -512,45 +535,21 @@ fn version_at(text: &str) -> Option<&str> {
 
 // ─── Refs from historical file contents ──────────────────────────────────────
 
-/// Extract action refs from in-memory YAML content (no filesystem access).
-/// Used by `--diff-base` to parse old file versions from `git show`.
-///
-/// Only `FullSha` refs are returned.
-pub(crate) fn extract_action_refs_from_content(
-    content: &str,
-    file: &Path,
-) -> Result<Vec<ActionRef>> {
-    let docs = load_yaml_guarded(content)?;
+/// Parse one workflow that is not on disk, such as an older version from git,
+/// and list the remote actions it uses. Local actions are not looked into.
+pub(crate) fn parse_workflow(content: &str, file: &Path) -> Result<(Yaml, Vec<ActionRef>)> {
+    let (docs, comments) = parse_yaml(content)?;
     let doc = docs.into_iter().next().unwrap_or(Yaml::Null);
-    Ok(extract_action_refs_from_doc(content, &doc, file))
-}
-
-/// Same as [`extract_action_refs_from_content`] but operates on an
-/// already-parsed document, so callers that have parsed the YAML for other
-/// reasons (e.g. replay's historical audit) don't pay for a second parse.
-/// `content` is still needed for the version-comment scan, which reads the raw
-/// source text rather than the parsed AST.
-pub(crate) fn extract_action_refs_from_doc(
-    content: &str,
-    doc: &Yaml,
-    file: &Path,
-) -> Vec<ActionRef> {
-    // Use a dummy repo root that won't resolve any local refs —
-    // we only care about remote SHA-pinned actions.
-    let dummy_root = Path::new("/nonexistent-hasp-diff-base-root");
+    // A root that no local ref resolves against.
+    let no_root = Path::new("/nonexistent-hasp-diff-base-root");
     let mut state = ScanState::default();
-    let extracted = walk_yaml(content.trim_start_matches('\u{feff}'))
-        .and_then(|comments| extract_uses(doc, file, dummy_root, comments, &mut state));
-    if let Err(e) = extracted {
+    if let Err(e) = extract_uses(&doc, file, no_root, comments, &mut state) {
         eprintln!(
             "hasp: note: partial parse of {}: {e} (remote refs still collected)",
             file.display()
         );
     }
-
-    // Only keep FullSha refs (mutable refs aren't relevant for diff-base)
-    state.action_refs.retain(|r| r.ref_kind == RefKind::FullSha);
-    state.action_refs
+    Ok((doc, state.action_refs))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1494,6 +1493,40 @@ runs:
     }
 
     #[test]
+    fn version_comments_are_found_after_text_of_any_width() {
+        // Each of these used to shift the position of everything below it.
+        for above in [
+            "",
+            "# ─── Release ───\n",
+            "name: \"✓ é 🚀\"\n",
+            "env:\n  NOTE: |\n    ─── é ───\n    🚀\n",
+            "env:\n  NOTE: >-\n    é\n\n    🚀 x\n",
+            "# one\r# two é\r",
+            "\u{feff}# é\r\n",
+        ] {
+            let steps = "      - {name: ü, uses: a/a@v1}  # v1.0.0\n      - uses: b/b@v2 # v2.0.0\n      - name: ─── é\n        uses: c/c@v3 # v3.0.0\n      - uses: d/d@v4\n";
+            for end in ["\n", "\r\n"] {
+                let text = format!("{above}jobs:\n  a:\n    steps:\n{steps}").replace('\n', end);
+                let refs = parse_workflow(&text, Path::new("a.yml")).unwrap().1;
+                let versions: Vec<_> = refs.iter().map(|r| r.comment_version.as_deref()).collect();
+                assert_eq!(
+                    versions,
+                    [Some("v1.0.0"), Some("v2.0.0"), Some("v3.0.0"), None],
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn finding_comments_on_one_long_line_stays_fast() {
+        let steps = "{uses: 'é #'}, ".repeat(50_000);
+        let begun = std::time::Instant::now();
+        let _ = load_yaml_guarded(&format!("jobs: {{a: {{steps: [{steps}]}}}}\n"));
+        assert!(begun.elapsed().as_secs() < 10, "took {:?}", begun.elapsed());
+    }
+
+    #[test]
     fn continued_lines_may_be_indented_less_than_their_key() {
         let indented = "on: push\njobs:\n  a:\n    strategy:\n      matrix:\n        os: [\n          x,\n          {b: 1}\n          ]\n    steps:\n      - run: '[ ]'\n";
         // Every way to pull those lines to the left means the same.
@@ -1554,7 +1587,7 @@ runs:
         let docs = load_yaml_guarded("\u{feff}on: push\n").unwrap();
         assert_eq!(docs[0]["on"].as_str(), Some("push"));
         let source = format!("\u{feff}{}", step(&format!("a/b@{SHA} # v1")));
-        let refs = extract_action_refs_from_content(&source, Path::new("w.yml")).unwrap();
+        let refs = parse_workflow(&source, Path::new("w.yml")).unwrap().1;
         assert_eq!(refs[0].comment_version.as_deref(), Some("v1"));
     }
 
@@ -1584,7 +1617,7 @@ runs:
             (format!("- uses: a/b@{SHA}"), None),
         ] {
             let source = format!("# é\njobs:\n  a:\n    steps:\n      {line}\n        # v0\n");
-            let refs = extract_action_refs_from_content(&source, Path::new("w.yml")).unwrap();
+            let refs = parse_workflow(&source, Path::new("w.yml")).unwrap().1;
             assert_eq!(refs.len(), 1, "{line}");
             assert_eq!(refs[0].comment_version.as_deref(), expected, "{line}");
         }
@@ -1594,8 +1627,9 @@ runs:
     fn every_claimed_version_is_checked() {
         let versions = |steps: &str| {
             let source = format!("jobs:\n  a:\n    steps:\n{steps}");
-            extract_action_refs_from_content(&source, Path::new("w.yml"))
+            parse_workflow(&source, Path::new("w.yml"))
                 .unwrap()
+                .1
                 .into_iter()
                 .map(|r| r.comment_version.unwrap_or_default())
                 .collect::<Vec<_>>()
