@@ -32,7 +32,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use cli::Mode;
 use error::{Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -616,35 +616,46 @@ fn compute_diff_base_changes(
             continue;
         };
 
-        // Build old ref map for this file, keyed by (owner, repo, path)
-        let mut old_map: HashMap<(&str, &str, Option<&str>), &scanner::ActionRef> = HashMap::new();
-        for r in &old_refs {
-            old_map.insert((&r.owner, &r.repo, r.path.as_deref()), r);
-        }
-
-        // Find pairs where SHA changed
-        for r in head_refs {
-            if r.file.as_path() != file || r.ref_kind != scanner::RefKind::FullSha {
-                continue;
-            }
-            let key: (&str, &str, Option<&str>) = (&r.owner, &r.repo, r.path.as_deref());
-            if let Some(old_ref) = old_map.get(&key)
-                && old_ref.ref_str != r.ref_str
-            {
-                changes.push(scanner::ActionRefChange {
-                    file: file.to_path_buf(),
-                    owner: r.owner.clone(),
-                    repo: r.repo.clone(),
-                    path: r.path.clone(),
-                    old_sha: old_ref.ref_str.clone(),
-                    new_sha: r.ref_str.clone(),
-                    old_comment: old_ref.comment_version.clone(),
-                    new_comment: r.comment_version.clone(),
-                });
-            }
-        }
+        let new_refs: Vec<_> = head_refs.iter().filter(|r| r.file == file).collect();
+        changes.extend(sha_changes(&old_refs, &new_refs));
     }
 
+    changes
+}
+
+/// Actions in one file whose pinned SHA is not one the file already used. An
+/// action can be pinned more than once in a file, so each is checked against
+/// every earlier pin of that action.
+fn sha_changes(
+    old_refs: &[scanner::ActionRef],
+    new_refs: &[&scanner::ActionRef],
+) -> Vec<scanner::ActionRefChange> {
+    let is_pin = |r: &scanner::ActionRef| r.ref_kind == scanner::RefKind::FullSha;
+    let mut changes = Vec::new();
+    for new in new_refs.iter().filter(|r| is_pin(r)) {
+        let old_pins: Vec<_> = old_refs
+            .iter()
+            .filter(|old| {
+                is_pin(old)
+                    && (&old.owner, &old.repo, &old.path) == (&new.owner, &new.repo, &new.path)
+            })
+            .collect();
+        if old_pins.iter().any(|old| old.ref_str == new.ref_str) {
+            continue;
+        }
+        if let Some(old) = old_pins.first() {
+            changes.push(scanner::ActionRefChange {
+                file: new.file.clone(),
+                owner: new.owner.clone(),
+                repo: new.repo.clone(),
+                path: new.path.clone(),
+                old_sha: old.ref_str.clone(),
+                new_sha: new.ref_str.clone(),
+                old_comment: old.comment_version.clone(),
+                new_comment: new.comment_version.clone(),
+            });
+        }
+    }
     changes
 }
 
@@ -1108,4 +1119,42 @@ fn join_socket_addrs(addrs: &[std::net::SocketAddr]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scanner::{ActionRef, RefKind};
+
+    fn action(ref_str: &str) -> ActionRef {
+        let is_sha = ref_str.len() == 40;
+        ActionRef {
+            file: PathBuf::from("ci.yml"),
+            owner: "o".into(),
+            repo: "r".into(),
+            path: None,
+            ref_str: ref_str.into(),
+            ref_kind: if is_sha {
+                RefKind::FullSha
+            } else {
+                RefKind::Mutable
+            },
+            comment_version: None,
+        }
+    }
+
+    #[test]
+    fn only_a_sha_the_file_did_not_use_before_is_a_change() {
+        let [a, b, c] = ["a", "b", "c"].map(|x| action(&x.repeat(40)));
+        let old = [a.clone(), b.clone()];
+        assert_eq!(sha_changes(&old, &[&a, &b]), Vec::new());
+        assert_eq!(sha_changes(&old, &[&b, &a]), Vec::new());
+
+        let changed = sha_changes(&old, &[&a, &c]);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].new_sha, c.ref_str);
+
+        // Pinning a tag for the first time leaves no SHA to compare with.
+        assert_eq!(sha_changes(&[action("v4")], &[&a]), Vec::new());
+    }
 }

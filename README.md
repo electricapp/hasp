@@ -105,7 +105,7 @@ hasp exec --manifest .hasp/publish.yml -- npm publish
 | Command             | What it does                                                                   |
 | ------------------- | ------------------------------------------------------------------------------ |
 | `hasp`              | Default scan: pin verification + API-backed provenance + `--paranoid` audits   |
-| `hasp diff <base>`  | PR-delta — scan base worktree vs HEAD, emit new/fixed/unchanged finding delta  |
+| `hasp diff <base>`  | PR-delta — scan base vs HEAD, emit new/fixed/unchanged findings and lost pins  |
 | `hasp tree`         | Scored supply-chain DAG of workflows → pinned `uses:` dependencies             |
 | `hasp replay`       | Historical re-audit — walk `git log --since=<window>` and replay current rules |
 | `hasp exec`         | Sandboxed step runner (kernel-confined, per-secret forward proxies)            |

@@ -2,7 +2,7 @@
 
 The hasp binary splits itself into isolated subprocesses, each with the minimum
 privileges needed for its job. Before forking, the launcher performs a
-pre-scan integrity check (git blob SHA-1) to detect post-checkout tampering.
+pre-scan integrity check (git blob hash) to detect post-checkout tampering.
 On Linux, the scanner is confined by Landlock and seccomp-BPF, while the
 verifier path gets an additional cgroup-BPF egress allowlist. The `GITHUB_TOKEN`
 never touches the process that parses untrusted YAML. A `.hasp.yml` policy file
@@ -247,7 +247,7 @@ async runtimes.
 | `ureq`           | Blocking HTTP client (rustls TLS)                             |
 | `ring`           | ECDSA P-256/P-384 for SLSA DSSE + Fulcio chain verification   |
 | `sha1`           | Git blob hashing for workflow integrity checks                |
-| `sha2`           | SHA-256 for `--self-check`                                    |
+| `sha2`           | SHA-256 for `--self-check` and SHA-256 git repositories       |
 | `base64`         | Sigstore certificate parsing in `--self-check`                |
 | `landlock`       | Filesystem sandboxing (Linux)                                 |
 | `libc`           | Seccomp-BPF + cgroup-BPF syscalls (Linux)                     |

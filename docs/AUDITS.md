@@ -1,7 +1,7 @@
 # What hasp Checks
 
 ## Pre-scan integrity
-- **Workflow integrity check** (`src/integrity.rs`): Computes git blob SHA-1 of each workflow file; detects post-checkout tampering by prior CI steps
+- **Workflow integrity check** (`src/integrity.rs`): Computes the git blob hash of each workflow file and compares it with `HEAD`; detects post-checkout tampering by prior CI steps
 
 ## Pin verification
 - Every `uses:` is pinned to a full 40-char SHA (not a mutable tag/branch)
