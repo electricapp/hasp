@@ -5,22 +5,28 @@ use crate::error::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Walk up from `start` looking for `.git` or `.hasp.yml`. Used to anchor
-/// policy loading and other repo-relative resolution. Falls back to `start`
-/// if neither is found within `MAX_DEPTH` levels.
+/// The root of the repo that contains `start`: the nearest directory with a
+/// `.git`. Anchors policy loading and other repo-relative resolution.
+///
+/// Outside a git checkout the root is the nearest directory with a
+/// `.hasp.yml`, searched from the directory that holds `.github`, or `start`
+/// itself. A `.hasp.yml` never outranks a `.git`: otherwise a nested one could
+/// stand in for the reviewed policy at the root.
 pub(crate) fn find_repo_root(start: &Path) -> PathBuf {
-    const MAX_DEPTH: u32 = 10;
-    let mut dir = start.to_path_buf();
-    let mut depth = 0_u32;
-    loop {
-        if dir.join(".git").exists() || dir.join(".hasp.yml").exists() {
-            return dir;
-        }
-        depth += 1;
-        if depth > MAX_DEPTH || !dir.pop() {
-            return start.to_path_buf();
-        }
+    const MAX_DEPTH: usize = 10;
+    if let Some(root) = start.ancestors().find(|dir| dir.join(".git").exists()) {
+        return root.to_path_buf();
     }
+    let base = start
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == ".github"))
+        .and_then(Path::parent)
+        .unwrap_or(start);
+    base.ancestors()
+        .take(MAX_DEPTH + 1)
+        .find(|dir| dir.join(".hasp.yml").exists())
+        .unwrap_or(base)
+        .to_path_buf()
 }
 
 /// Reject obviously hostile git ref strings before passing them to `git`.
@@ -89,6 +95,21 @@ pub(crate) fn resolve_ref_sha(repo_root: &Path, ref_str: &str) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_policy_file_does_not_move_the_repo_root() {
+        let root = std::env::temp_dir().join(format!("hasp-root-{}", std::process::id()));
+        let workflows = root.join(".github/workflows");
+        std::fs::create_dir_all(&workflows).expect("create dirs");
+        for dir in [&root, &root.join(".github"), &workflows] {
+            std::fs::write(dir.join(".hasp.yml"), "version: 1\n").expect("write policy");
+        }
+        assert_eq!(find_repo_root(&workflows), root, "outside a git checkout");
+        std::fs::remove_file(root.join(".hasp.yml")).expect("remove root policy");
+        std::fs::create_dir_all(root.join(".git")).expect("create .git");
+        assert_eq!(find_repo_root(&workflows), root, "in a git checkout");
+        std::fs::remove_dir_all(&root).expect("clean up");
+    }
 
     #[test]
     fn is_sane_git_ref_accepts_normal_refs() {

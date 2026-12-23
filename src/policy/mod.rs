@@ -1,17 +1,19 @@
+mod drift;
 mod parse;
-use parse::{
-    parse_action_override, parse_check_config, parse_duration, parse_suppression,
-    parse_trust_config,
-};
+mod suppress;
 
-use crate::audit::{Check, TrustLists};
+pub(crate) use drift::drift_since;
+pub(crate) use suppress::Suppressed;
+
+use crate::audit::{AuditFinding, Check, TrustLists};
 use crate::error::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use yaml_rust2::{Yaml, YamlLoader};
+use suppress::Suppression;
 
 // ─── Check level ─────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ordered from strictest to weakest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum CheckLevel {
     Deny,
     Warn,
@@ -19,7 +21,7 @@ pub(crate) enum CheckLevel {
 }
 
 impl CheckLevel {
-    pub(super) fn parse(s: &str) -> Result<Self> {
+    fn parse(s: &str) -> Result<Self> {
         match s {
             "deny" => Ok(Self::Deny),
             "warn" => Ok(Self::Warn),
@@ -28,13 +30,11 @@ impl CheckLevel {
         }
     }
 
-    /// Most-restrictive-wins merge.
-    #[allow(dead_code)] // used in tests
-    pub(crate) const fn merge_restrictive(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Deny, _) | (_, Self::Deny) => Self::Deny,
-            (Self::Warn, _) | (_, Self::Warn) => Self::Warn,
-            (Self::Off, Self::Off) => Self::Off,
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Warn => "warn",
+            Self::Off => "off",
         }
     }
 
@@ -49,7 +49,8 @@ impl CheckLevel {
 
 // ─── Pin policy ──────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ordered from strictest to weakest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PinPolicy {
     Deny,
     Warn,
@@ -57,12 +58,20 @@ pub(crate) enum PinPolicy {
 }
 
 impl PinPolicy {
-    pub(super) fn parse(s: &str) -> Result<Self> {
+    fn parse(s: &str) -> Result<Self> {
         match s {
             "deny" => Ok(Self::Deny),
             "warn" => Ok(Self::Warn),
             "off" => Ok(Self::Off),
             other => bail!("Invalid pin policy `{other}`: expected deny, warn, or off"),
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Warn => "warn",
+            Self::Off => "off",
         }
     }
 }
@@ -140,37 +149,57 @@ impl Default for CheckConfig {
     }
 }
 
-// ─── Partial check config (for per-action overrides) ─────────────────────────
+impl CheckConfig {
+    const fn slot(&mut self, check: Check) -> &mut CheckLevel {
+        match check {
+            Check::ExpressionInjection => &mut self.expression_injection,
+            Check::Permissions => &mut self.permissions,
+            Check::SecretExposure => &mut self.secret_exposure,
+            Check::PrivilegedTriggers => &mut self.privileged_triggers,
+            Check::GithubEnvWrites => &mut self.github_env_writes,
+            Check::SecretsInherit => &mut self.secrets_inherit,
+            Check::ContainsBypass => &mut self.contains_bypass,
+            Check::PersistCredentials => &mut self.persist_credentials,
+            Check::Typosquatting => &mut self.typosquatting,
+            Check::UntrustedSources => &mut self.untrusted_sources,
+            Check::CrossWorkflow => &mut self.cross_workflow,
+            Check::Oidc => &mut self.oidc,
+            Check::ExternalArtifacts => &mut self.external_artifacts,
+            Check::Reachability => &mut self.provenance.reachability,
+            Check::Signatures => &mut self.provenance.signatures,
+            Check::FreshCommit => &mut self.provenance.fresh_commit,
+            Check::TagAgeGap => &mut self.provenance.tag_age_gap,
+            Check::RepoReputation => &mut self.provenance.repo_reputation,
+            Check::RecentRepo => &mut self.provenance.recent_repo,
+            Check::Transitive => &mut self.provenance.transitive,
+            Check::HiddenExecution => &mut self.provenance.hidden_execution,
+            Check::SlsaAttestation => &mut self.provenance.slsa_attestation,
+        }
+    }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct PartialCheckConfig {
-    pub(super) expression_injection: Option<CheckLevel>,
-    pub(super) permissions: Option<CheckLevel>,
-    pub(super) secret_exposure: Option<CheckLevel>,
-    pub(super) privileged_triggers: Option<CheckLevel>,
-    pub(super) github_env_writes: Option<CheckLevel>,
-    pub(super) secrets_inherit: Option<CheckLevel>,
-    pub(super) contains_bypass: Option<CheckLevel>,
-    pub(super) persist_credentials: Option<CheckLevel>,
-    pub(super) typosquatting: Option<CheckLevel>,
-    pub(super) untrusted_sources: Option<CheckLevel>,
-    pub(super) cross_workflow: Option<CheckLevel>,
-    pub(super) oidc: Option<CheckLevel>,
-    pub(super) external_artifacts: Option<CheckLevel>,
-    pub(super) provenance: Option<PartialProvenanceConfig>,
+    fn level(&self, check: Check) -> CheckLevel {
+        *self.clone().slot(check)
+    }
+
+    const fn set(&mut self, check: Check, level: CheckLevel) {
+        *self.slot(check) = level;
+    }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct PartialProvenanceConfig {
-    pub(super) reachability: Option<CheckLevel>,
-    pub(super) signatures: Option<CheckLevel>,
-    pub(super) fresh_commit: Option<CheckLevel>,
-    pub(super) tag_age_gap: Option<CheckLevel>,
-    pub(super) repo_reputation: Option<CheckLevel>,
-    pub(super) recent_repo: Option<CheckLevel>,
-    pub(super) transitive: Option<CheckLevel>,
-    pub(super) hidden_execution: Option<CheckLevel>,
-    pub(super) slsa_attestation: Option<CheckLevel>,
+/// Checks that live under `checks.provenance` in the policy file.
+const fn is_provenance(check: Check) -> bool {
+    matches!(
+        check,
+        Check::Reachability
+            | Check::Signatures
+            | Check::FreshCommit
+            | Check::TagAgeGap
+            | Check::RepoReputation
+            | Check::RecentRepo
+            | Check::Transitive
+            | Check::HiddenExecution
+            | Check::SlsaAttestation
+    )
 }
 
 // ─── Trust configuration ─────────────────────────────────────────────────────
@@ -182,7 +211,7 @@ pub(crate) enum ListMode {
 }
 
 impl ListMode {
-    pub(super) fn parse(s: &str) -> Result<Self> {
+    fn parse(s: &str) -> Result<Self> {
         match s {
             "extend" => Ok(Self::Extend),
             "replace" => Ok(Self::Replace),
@@ -204,27 +233,15 @@ pub(crate) struct TrustConfig {
     pub(crate) high_impact_secrets: Option<ListOverride>,
 }
 
-// ─── Action override ─────────────────────────────────────────────────────────
+// ─── Per-action rules ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
-pub(super) struct ActionOverride {
-    pub(super) pattern: String,
-    pub(super) pin: Option<PinPolicy>,
-    pub(super) min_sha_age: Option<i64>,
-    pub(super) checks: Option<PartialCheckConfig>,
+struct ActionOverride {
+    pattern: String,
+    pin: Option<PinPolicy>,
+    min_sha_age: Option<i64>,
+    checks: Vec<(Check, CheckLevel)>,
 }
-
-// ─── Suppression ─────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone)]
-pub(super) struct Suppression {
-    pub(super) check: String,
-    pub(super) pattern: String,
-    pub(super) file: Option<String>,
-    pub(super) reason: String,
-}
-
-// ─── Resolved policy (after cascade for a specific action) ───────────────────
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedPolicy {
@@ -236,10 +253,31 @@ pub(crate) struct ResolvedPolicy {
 
 // ─── Policy ──────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OidcPolicyRef {
     pub(crate) provider: String,
     pub(crate) path: PathBuf,
+}
+
+/// What the command line asked for. The policy file can be stricter than this,
+/// never weaker.
+#[derive(Debug, Clone, Copy, Default)]
+struct CliFloor {
+    strict: bool,
+    paranoid: bool,
+    min_sha_age_seconds: Option<i64>,
+    security_action_min_sha_age_seconds: Option<i64>,
+}
+
+impl CliFloor {
+    /// True if the command line pins `check` to deny. An explicit age flag pins
+    /// `fresh-commit`, the check that reports commits younger than that age.
+    const fn denies(self, check: Check) -> bool {
+        self.paranoid
+            || (matches!(check, Check::FreshCommit)
+                && (self.min_sha_age_seconds.is_some()
+                    || self.security_action_min_sha_age_seconds.is_some()))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +291,10 @@ pub(crate) struct Policy {
     pub(crate) oidc_policies: Vec<OidcPolicyRef>,
     actions: Vec<ActionOverride>,
     suppressions: Vec<Suppression>,
+    cli: CliFloor,
+    /// Where the policy file is, or would be if the repo had one. `None` with
+    /// `--no-policy`.
+    path: Option<PathBuf>,
 }
 
 impl Default for Policy {
@@ -267,6 +309,8 @@ impl Default for Policy {
             oidc_policies: Vec::new(),
             actions: Vec::new(),
             suppressions: Vec::new(),
+            cli: CliFloor::default(),
+            path: None,
         }
     }
 }
@@ -278,26 +322,15 @@ impl Policy {
     /// Try to load `.hasp.yml` from the given directory. Returns `None` if the
     /// file does not exist.
     pub(crate) fn load(dir: &Path) -> Result<Option<Self>> {
-        let path = dir.join(".hasp.yml");
-        if !path.is_file() {
-            return Ok(None);
+        let path = Self::policy_path(dir);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Self::load_from(&path).map(Some),
         }
-        Self::check_file_size(&path)?;
-        let text =
-            std::fs::read_to_string(&path).context(format!("Failed to read {}", path.display()))?;
-        Self::parse(&text, &path).map(Some)
     }
 
     /// Load from an explicit path.
     pub(crate) fn load_from(path: &Path) -> Result<Self> {
-        Self::check_file_size(path)?;
-        let text =
-            std::fs::read_to_string(path).context(format!("Failed to read {}", path.display()))?;
-        Self::parse(&text, path)
-    }
-
-    /// Reject policy files larger than `MAX_POLICY_SIZE`.
-    fn check_file_size(path: &Path) -> Result<()> {
         let meta = std::fs::metadata(path)
             .context(format!("Failed to read metadata for {}", path.display()))?;
         if meta.len() > Self::MAX_POLICY_SIZE {
@@ -308,137 +341,29 @@ impl Policy {
                 Self::MAX_POLICY_SIZE
             );
         }
-        Ok(())
+        let text =
+            std::fs::read_to_string(path).context(format!("Failed to read {}", path.display()))?;
+        Self::parse(&text, path)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn parse(text: &str, path: &Path) -> Result<Self> {
-        let docs = YamlLoader::load_from_str(text)
+        let docs = crate::scanner::load_yaml_guarded(text)
             .context(format!("Invalid YAML in {}", path.display()))?;
-        let doc = docs
-            .into_iter()
-            .next()
-            .context(format!("Empty YAML document in {}", path.display()))?;
-        let map = doc.as_hash().context(format!(
-            "Expected mapping at top level in {}",
-            path.display()
-        ))?;
+        let [doc] = docs.as_slice() else {
+            bail!(
+                "Expected one YAML document in {}, found {}",
+                path.display(),
+                docs.len()
+            );
+        };
+        parse::parse_policy(doc).context(format!("Invalid policy {}", path.display()))
+    }
 
-        let mut policy = Self::default();
-
-        // version (required)
-        let version_key = Yaml::String("version".to_string());
-        let version = map
-            .get(&version_key)
-            .context(format!("`version` is required in {}", path.display()))?
-            .as_i64()
-            .context("version must be an integer")?;
-        if version != 1 {
-            bail!("Unsupported policy version {version} (only version 1 is supported)");
-        }
-
-        // pin
-        let pin_key = Yaml::String("pin".to_string());
-        if let Some(v) = map.get(&pin_key).and_then(|v| v.as_str()) {
-            policy.pin = PinPolicy::parse(v)?;
-        }
-
-        // min-sha-age
-        let age_key = Yaml::String("min-sha-age".to_string());
-        if let Some(v) = map.get(&age_key).and_then(|v| v.as_str()) {
-            policy.min_sha_age_seconds = Some(parse_duration(v)?);
-        }
-
-        // security-action-min-sha-age
-        let sec_age_key = Yaml::String("security-action-min-sha-age".to_string());
-        if let Some(v) = map.get(&sec_age_key).and_then(|v| v.as_str()) {
-            policy.security_action_min_sha_age_seconds = Some(parse_duration(v)?);
-        }
-
-        // max-transitive-depth
-        let depth_key = Yaml::String("max-transitive-depth".to_string());
-        if let Some(v) = map.get(&depth_key).and_then(Yaml::as_i64) {
-            if !(1..=10).contains(&v) {
-                bail!("max-transitive-depth must be between 1 and 10, got {v}");
-            }
-            policy.max_transitive_depth =
-                Some(u8::try_from(v).expect("range already validated to 1..=10"));
-        }
-
-        // checks
-        let checks_key = Yaml::String("checks".to_string());
-        if let Some(checks_val) = map.get(&checks_key) {
-            policy.checks = parse_check_config(checks_val)?;
-        }
-
-        // trust
-        let trust_key = Yaml::String("trust".to_string());
-        if let Some(trust_val) = map.get(&trust_key) {
-            policy.trust = parse_trust_config(trust_val)?;
-        }
-
-        // actions
-        let actions_key = Yaml::String("actions".to_string());
-        if let Some(actions_val) = map.get(&actions_key).and_then(|v| v.as_vec()) {
-            for item in actions_val {
-                policy.actions.push(parse_action_override(item)?);
-            }
-        }
-
-        // ignore
-        let ignore_key = Yaml::String("ignore".to_string());
-        if let Some(ignore_val) = map.get(&ignore_key).and_then(|v| v.as_vec()) {
-            for item in ignore_val {
-                policy.suppressions.push(parse_suppression(item)?);
-            }
-        }
-
-        // oidc trust-policy references
-        let oidc_key = Yaml::String("oidc".to_string());
-        if let Some(oidc_val) = map.get(&oidc_key).and_then(|v| v.as_vec()) {
-            for item in oidc_val {
-                let entry = item.as_hash().context("oidc entries must be mappings")?;
-                let provider = entry
-                    .get(&Yaml::String("provider".to_string()))
-                    .and_then(|v| v.as_str())
-                    .context("oidc entry requires `provider`")?
-                    .to_string();
-                let raw_path = entry
-                    .get(&Yaml::String("path".to_string()))
-                    .and_then(|v| v.as_str())
-                    .context("oidc entry requires `path`")?;
-                policy.oidc_policies.push(OidcPolicyRef {
-                    provider,
-                    path: PathBuf::from(raw_path),
-                });
-            }
-        }
-
-        // Reject unknown top-level keys
-        let known_keys: &[&str] = &[
-            "version",
-            "pin",
-            "min-sha-age",
-            "security-action-min-sha-age",
-            "max-transitive-depth",
-            "checks",
-            "trust",
-            "actions",
-            "ignore",
-            "oidc",
-        ];
-        for key in map.keys() {
-            if let Some(k) = key.as_str()
-                && !known_keys.contains(&k)
-            {
-                bail!(
-                    "Unknown top-level key `{k}` in policy file {}",
-                    path.display()
-                );
-            }
-        }
-
-        Ok(policy)
+    /// The first `actions:` rule that covers `target` (`owner/repo[/path]`).
+    fn rule_for(&self, target: &str) -> Option<&ActionOverride> {
+        self.actions
+            .iter()
+            .find(|rule| covers(&rule.pattern, target))
     }
 
     /// Resolve the effective policy for a specific action (owner/repo).
@@ -448,75 +373,119 @@ impl Policy {
         repo: &str,
         path: Option<&str>,
     ) -> ResolvedPolicy {
-        let target = path.map_or_else(
+        self.resolve_target(&path.map_or_else(
             || format!("{owner}/{repo}"),
             |p| format!("{owner}/{repo}/{p}"),
-        );
+        ))
+    }
+
+    fn resolve_target(&self, target: &str) -> ResolvedPolicy {
+        self.resolve_rule(self.rule_for(target))
+    }
+
+    /// The global settings with `rule` applied, as far as the command line lets
+    /// a rule lower them.
+    fn resolve_rule(&self, rule: Option<&ActionOverride>) -> ResolvedPolicy {
         let mut resolved = ResolvedPolicy {
             pin: self.pin,
             min_sha_age_seconds: self.min_sha_age_seconds,
             security_action_min_sha_age_seconds: self.security_action_min_sha_age_seconds,
             checks: self.checks.clone(),
         };
-
-        // First match wins
-        for action_override in &self.actions {
-            if glob_match(&action_override.pattern, &target) {
-                if let Some(pin) = action_override.pin {
-                    resolved.pin = pin;
-                }
-                if let Some(age) = action_override.min_sha_age {
-                    resolved.min_sha_age_seconds = Some(age);
-                }
-                if let Some(partial) = &action_override.checks {
-                    apply_partial_checks(&mut resolved.checks, partial);
-                }
-                break;
+        let Some(rule) = rule else {
+            return resolved;
+        };
+        let (pin_floor, age_floor) = if self.cli.paranoid {
+            (self.pin, self.min_sha_age_seconds)
+        } else {
+            (PinPolicy::Off, self.cli.min_sha_age_seconds)
+        };
+        if let Some(pin) = rule.pin {
+            resolved.pin = if self.cli.strict {
+                PinPolicy::Deny
+            } else {
+                pin.min(pin_floor)
+            };
+        }
+        if rule.min_sha_age.is_some() {
+            resolved.min_sha_age_seconds = rule.min_sha_age.max(age_floor);
+        }
+        for (check, level) in &rule.checks {
+            if !self.cli.denies(*check) {
+                resolved.checks.set(*check, *level);
             }
         }
-
         resolved
     }
 
-    /// Check if a finding should be suppressed.
-    ///
-    /// `action_target` is `Some("owner/repo")` when the finding is tied to a
-    /// specific action, or `None` for findings without action context (e.g.
-    /// missing permissions). When `None`, a suppression pattern of `"*"` matches.
-    pub(crate) fn is_suppressed(
-        &self,
-        check: Check,
-        action_target: Option<&str>,
-        file: &Path,
-    ) -> Option<&str> {
-        for s in &self.suppressions {
-            if s.check != check.name() {
-                continue;
+    /// The levels to run the audits at: the global ones, plus every check that
+    /// is off globally but switched on by some `actions:` rule. Findings then
+    /// get their real level in [`Policy::apply_to_findings`].
+    pub(crate) fn scan_checks(&self) -> CheckConfig {
+        let mut checks = self.checks.clone();
+        for (check, level) in self.actions.iter().flat_map(|rule| &rule.checks) {
+            if !level.is_off() && checks.slot(*check).is_off() {
+                checks.set(*check, *level);
             }
-            // `*` and `*/*` cover every finding, with or without an action.
-            let pattern_matches = matches!(s.pattern.as_str(), "*" | "*/*")
-                || action_target.is_some_and(|target| glob_match(&s.pattern, target));
-            if !pattern_matches {
-                continue;
-            }
-            if let Some(file_filter) = &s.file {
-                let file_str = file.to_string_lossy();
-                // If the filter has no path separator, match against the
-                // basename so `file: release.yml` works regardless of the
-                // absolute/relative path in the finding.
-                let target: &str = if file_filter.contains('/') {
-                    &file_str
-                } else {
-                    file.file_name()
-                        .map_or(&*file_str, |n| n.to_str().unwrap_or(&file_str))
-                };
-                if !glob_match(file_filter, target) {
-                    continue;
-                }
-            }
-            return Some(&s.reason);
         }
-        None
+        checks
+    }
+
+    /// Give each finding the level its action's rule asks for, drop the ones
+    /// that are off, then drop the ones an `ignore:` entry covers.
+    ///
+    /// With `paranoid`, entries that would hide a whole check are refused and
+    /// every entry that is used is listed in the notes.
+    pub(crate) fn apply_to_findings(
+        &self,
+        findings: &mut Vec<AuditFinding>,
+        repo_root: &Path,
+        paranoid: bool,
+    ) -> Suppressed {
+        findings.retain_mut(|finding| self.apply_action_level(finding));
+        suppress::apply(&self.suppressions, findings, repo_root, paranoid)
+    }
+
+    /// Returns false if the finding's check is off for its action.
+    fn apply_action_level(&self, finding: &mut AuditFinding) -> bool {
+        if self.cli.denies(finding.check) {
+            return true;
+        }
+        let rule_level = finding
+            .target
+            .as_deref()
+            .and_then(|target| self.rule_for(target))
+            .and_then(|rule| {
+                let levels = rule.checks.iter();
+                levels
+                    .rev()
+                    .find_map(|(check, level)| (*check == finding.check).then_some(*level))
+            });
+        if let Some(level) = rule_level {
+            finding.is_warning = level.is_warn();
+        }
+        !rule_level
+            .unwrap_or_else(|| self.checks.level(finding.check))
+            .is_off()
+    }
+
+    /// What each `actions:` rule lowers below the global settings, one line per
+    /// rule that lowers anything.
+    pub(crate) fn weakening_rules(&self) -> Vec<String> {
+        let global = self.resolve_rule(None);
+        self.actions
+            .iter()
+            .filter_map(|rule| {
+                let lowered = drift::weakenings(&global, &self.resolve_rule(Some(rule)));
+                (!lowered.is_empty()).then(|| {
+                    format!(
+                        "policy rule `{}` is weaker than the global settings: {}",
+                        rule.pattern,
+                        lowered.join(", ")
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Compute effective list by composing policy overrides with built-in values.
@@ -559,106 +528,68 @@ impl Policy {
 
     /// Merge CLI flags into the policy (most restrictive wins).
     pub(crate) fn merge_cli(&mut self, args: &crate::cli::Args) {
-        if args.strict {
+        self.apply_floor(CliFloor {
+            strict: args.strict,
+            paranoid: args.paranoid,
+            min_sha_age_seconds: args.min_sha_age_seconds,
+            security_action_min_sha_age_seconds: args.security_action_min_sha_age_seconds,
+        });
+    }
+
+    fn apply_floor(&mut self, cli: CliFloor) {
+        self.cli = cli;
+        if cli.strict {
             self.pin = PinPolicy::Deny;
         }
-        if args.paranoid {
-            // All checks become deny (most restrictive wins)
-            set_all_checks_deny(&mut self.checks);
-            // Set default age policies if not already set
-            if self.min_sha_age_seconds.is_none() {
-                self.min_sha_age_seconds = Some(48 * 60 * 60);
-            }
-            if self.security_action_min_sha_age_seconds.is_none() {
-                self.security_action_min_sha_age_seconds = Some(30 * 24 * 60 * 60);
+        for check in Check::ALL {
+            if cli.denies(*check) {
+                self.checks.set(*check, CheckLevel::Deny);
             }
         }
-        // CLI duration flags override policy values (most restrictive wins)
-        if let Some(cli_age) = args.min_sha_age_seconds {
-            self.min_sha_age_seconds =
-                Some(self.min_sha_age_seconds.map_or(cli_age, |p| cli_age.max(p)));
+        if cli.paranoid {
+            self.min_sha_age_seconds.get_or_insert(48 * 60 * 60);
+            self.security_action_min_sha_age_seconds
+                .get_or_insert(30 * 24 * 60 * 60);
         }
-        if let Some(cli_age) = args.security_action_min_sha_age_seconds {
-            self.security_action_min_sha_age_seconds = Some(
-                self.security_action_min_sha_age_seconds
-                    .map_or(cli_age, |p| cli_age.max(p)),
-            );
-        }
+        self.min_sha_age_seconds = self.min_sha_age_seconds.max(cli.min_sha_age_seconds);
+        self.security_action_min_sha_age_seconds = self
+            .security_action_min_sha_age_seconds
+            .max(cli.security_action_min_sha_age_seconds);
     }
 
-    /// Returns true if any check is not `Off`.
-    pub(crate) const fn has_any_enabled_check(&self) -> bool {
-        let c = &self.checks;
-        !c.expression_injection.is_off()
-            || !c.permissions.is_off()
-            || !c.secret_exposure.is_off()
-            || !c.privileged_triggers.is_off()
-            || !c.github_env_writes.is_off()
-            || !c.secrets_inherit.is_off()
-            || !c.contains_bypass.is_off()
-            || !c.persist_credentials.is_off()
-            || !c.typosquatting.is_off()
-            || !c.untrusted_sources.is_off()
-            || !c.cross_workflow.is_off()
-            || !c.oidc.is_off()
-            || !c.external_artifacts.is_off()
-            || !c.provenance.reachability.is_off()
-            || !c.provenance.signatures.is_off()
-            || !c.provenance.fresh_commit.is_off()
-            || !c.provenance.tag_age_gap.is_off()
-            || !c.provenance.repo_reputation.is_off()
-            || !c.provenance.recent_repo.is_off()
-            || !c.provenance.transitive.is_off()
-            || !c.provenance.hidden_execution.is_off()
-            || !c.provenance.slsa_attestation.is_off()
-    }
-
-    /// Returns true if any provenance sub-check is enabled.
-    pub(crate) const fn has_any_provenance_check(&self) -> bool {
-        let p = &self.checks.provenance;
-        !p.reachability.is_off()
-            || !p.signatures.is_off()
-            || !p.fresh_commit.is_off()
-            || !p.tag_age_gap.is_off()
-            || !p.repo_reputation.is_off()
-            || !p.recent_repo.is_off()
-            || !p.transitive.is_off()
-            || !p.hidden_execution.is_off()
-            || !p.slsa_attestation.is_off()
-    }
-
-    /// Returns true if the policy has any suppressions configured.
-    pub(crate) const fn has_suppressions(&self) -> bool {
-        !self.suppressions.is_empty()
-    }
-
-    /// Returns true if any suppression uses a wildcard-all action pattern
-    /// without also being scoped by a `file:` filter. A wildcard `match:` is
-    /// fine when the suppression already targets a specific check + file —
-    /// many findings (permissions, github-env-writes, etc.) carry no action
-    /// context and can only be matched by `*`.
-    pub(crate) fn has_broad_suppressions(&self) -> bool {
-        self.suppressions
+    /// Returns true if any check is not `Off`, globally or for some action.
+    pub(crate) fn has_any_enabled_check(&self) -> bool {
+        let checks = self.scan_checks();
+        Check::ALL
             .iter()
-            .any(|s| (s.pattern == "*" || s.pattern == "*/*") && s.file.is_none())
+            .any(|check| !checks.level(*check).is_off())
     }
 
-    /// Parse a policy from text content (for drift comparison against base branch).
-    pub(crate) fn parse_text(text: &str) -> Result<Self> {
-        Self::parse(text, Path::new("<base-branch>"))
+    /// Returns true if any provenance check is enabled, globally or for some
+    /// action.
+    pub(crate) fn has_any_provenance_check(&self) -> bool {
+        let checks = self.scan_checks();
+        Check::ALL
+            .iter()
+            .any(|check| is_provenance(*check) && !checks.level(*check).is_off())
     }
 
-    /// Path to the policy file (for display only).
+    /// Returns true if any `ignore:` entry hides a whole check: it names
+    /// neither a specific action nor a specific file.
+    pub(crate) fn has_broad_suppressions(&self) -> bool {
+        self.suppressions.iter().any(Suppression::is_broad)
+    }
+
+    /// Path to the policy file of the repo rooted at `dir`.
     pub(crate) fn policy_path(dir: &Path) -> PathBuf {
         dir.join(".hasp.yml")
     }
 
-    /// Resolve the effective policy for a CLI invocation, honoring
-    /// `--no-policy`, `--policy <path>`, and `--paranoid`. Walks up from
-    /// `canonical_dir` to find a default `.hasp.yml` when neither flag is
-    /// given. Returns `(policy, loaded_path)` where `loaded_path` is `Some`
-    /// for the explicit `--policy` case and for an auto-discovered
-    /// `.hasp.yml`, and `None` when no policy file was used.
+    /// Resolve the effective policy for a CLI invocation. The policy is the
+    /// `--policy` file, or `.hasp.yml` at the root of the repo that contains
+    /// `canonical_dir`, or the built-in defaults; the CLI flags are merged in
+    /// every case. Returns `(policy, loaded_path)` where `loaded_path` is `None`
+    /// when no policy file was used.
     ///
     /// This is the single source of truth for both the launcher (`main`)
     /// and `hasp diff`; the caller decides whether to emit any user-facing
@@ -667,289 +598,48 @@ impl Policy {
         args: &crate::cli::Args,
         canonical_dir: &Path,
     ) -> Result<(Self, Option<PathBuf>)> {
-        if args.no_policy {
-            let mut p = Self::default();
-            if args.paranoid {
-                p.merge_cli(args);
-            }
-            return Ok((p, None));
-        }
-        if let Some(path) = &args.policy_path {
-            let canonical = path
+        let mut path = None;
+        let loaded = if args.no_policy {
+            None
+        } else if let Some(explicit) = &args.policy_path {
+            let canonical = explicit
                 .canonicalize()
-                .context(format!("Cannot resolve policy path {}", path.display()))?;
-            let mut p = Self::load_from(&canonical)?;
-            p.merge_cli(args);
-            return Ok((p, Some(canonical)));
-        }
-        let repo_root = crate::git_util::find_repo_root(canonical_dir);
-        Self::load(&repo_root)?.map_or_else(
-            || {
-                let mut p = Self::default();
-                if args.paranoid {
-                    p.merge_cli(args);
-                }
-                Ok((p, None))
-            },
-            |mut p| {
-                p.merge_cli(args);
-                Ok((p, Some(Self::policy_path(&repo_root))))
-            },
-        )
+                .context(format!("Cannot resolve policy path {}", explicit.display()))?;
+            let policy = Self::load_from(&canonical)?;
+            path = Some(canonical);
+            Some(policy)
+        } else {
+            let root = crate::git_util::find_repo_root(canonical_dir);
+            path = Some(Self::policy_path(&root));
+            Self::load(&root)?
+        };
+        let loaded_path = loaded.is_some().then(|| path.clone()).flatten();
+        let mut policy = loaded.unwrap_or_default();
+        policy.path = path;
+        policy.merge_cli(args);
+        Ok((policy, loaded_path))
+    }
+
+    /// `.hasp.yml` files between `canonical_dir` and the repo root. They are
+    /// not read: a rule that protects `/.hasp.yml` would not cover them.
+    pub(crate) fn nested_files(canonical_dir: &Path) -> Vec<PathBuf> {
+        let root = crate::git_util::find_repo_root(canonical_dir);
+        canonical_dir
+            .ancestors()
+            .take_while(|dir| *dir != root)
+            .map(Self::policy_path)
+            .filter(|path| path.symlink_metadata().is_ok())
+            .collect()
     }
 }
 
-// ─── Policy drift detection ──────────────────────────────────────────────────
-
-/// A single policy change that weakens security posture.
-#[derive(Debug)]
-pub(crate) struct PolicyDrift {
-    pub(crate) description: String,
-}
-
-/// Compare two policies and return a list of changes where the `new` policy
-/// is weaker than the `old` one. Used by `--diff-base` to detect policy
-/// weakening in a PR.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn detect_policy_drift(old: &Policy, new: &Policy) -> Vec<PolicyDrift> {
-    let mut drifts = Vec::new();
-
-    // Pin policy weakened
-    drift_pin(&mut drifts, "pin", old.pin, new.pin);
-
-    // Age policies removed or shortened
-    drift_age(
-        &mut drifts,
-        "min-sha-age",
-        old.min_sha_age_seconds,
-        new.min_sha_age_seconds,
-    );
-    drift_age(
-        &mut drifts,
-        "security-action-min-sha-age",
-        old.security_action_min_sha_age_seconds,
-        new.security_action_min_sha_age_seconds,
-    );
-
-    // Check levels weakened
-    drift_check(
-        &mut drifts,
-        "expression-injection",
-        old.checks.expression_injection,
-        new.checks.expression_injection,
-    );
-    drift_check(
-        &mut drifts,
-        "permissions",
-        old.checks.permissions,
-        new.checks.permissions,
-    );
-    drift_check(
-        &mut drifts,
-        "secret-exposure",
-        old.checks.secret_exposure,
-        new.checks.secret_exposure,
-    );
-    drift_check(
-        &mut drifts,
-        "privileged-triggers",
-        old.checks.privileged_triggers,
-        new.checks.privileged_triggers,
-    );
-    drift_check(
-        &mut drifts,
-        "github-env-writes",
-        old.checks.github_env_writes,
-        new.checks.github_env_writes,
-    );
-    drift_check(
-        &mut drifts,
-        "secrets-inherit",
-        old.checks.secrets_inherit,
-        new.checks.secrets_inherit,
-    );
-    drift_check(
-        &mut drifts,
-        "contains-bypass",
-        old.checks.contains_bypass,
-        new.checks.contains_bypass,
-    );
-    drift_check(
-        &mut drifts,
-        "persist-credentials",
-        old.checks.persist_credentials,
-        new.checks.persist_credentials,
-    );
-    drift_check(
-        &mut drifts,
-        "typosquatting",
-        old.checks.typosquatting,
-        new.checks.typosquatting,
-    );
-    drift_check(
-        &mut drifts,
-        "untrusted-sources",
-        old.checks.untrusted_sources,
-        new.checks.untrusted_sources,
-    );
-    drift_check(
-        &mut drifts,
-        "cross-workflow",
-        old.checks.cross_workflow,
-        new.checks.cross_workflow,
-    );
-    drift_check(&mut drifts, "oidc", old.checks.oidc, new.checks.oidc);
-    drift_check(
-        &mut drifts,
-        "external-artifacts",
-        old.checks.external_artifacts,
-        new.checks.external_artifacts,
-    );
-
-    // Provenance sub-checks
-    drift_check(
-        &mut drifts,
-        "provenance.reachability",
-        old.checks.provenance.reachability,
-        new.checks.provenance.reachability,
-    );
-    drift_check(
-        &mut drifts,
-        "provenance.signatures",
-        old.checks.provenance.signatures,
-        new.checks.provenance.signatures,
-    );
-    drift_check(
-        &mut drifts,
-        "provenance.fresh-commit",
-        old.checks.provenance.fresh_commit,
-        new.checks.provenance.fresh_commit,
-    );
-    drift_check(
-        &mut drifts,
-        "provenance.tag-age-gap",
-        old.checks.provenance.tag_age_gap,
-        new.checks.provenance.tag_age_gap,
-    );
-    drift_check(
-        &mut drifts,
-        "provenance.repo-reputation",
-        old.checks.provenance.repo_reputation,
-        new.checks.provenance.repo_reputation,
-    );
-    drift_check(
-        &mut drifts,
-        "provenance.recent-repo",
-        old.checks.provenance.recent_repo,
-        new.checks.provenance.recent_repo,
-    );
-    drift_check(
-        &mut drifts,
-        "provenance.transitive",
-        old.checks.provenance.transitive,
-        new.checks.provenance.transitive,
-    );
-    drift_check(
-        &mut drifts,
-        "provenance.hidden-execution",
-        old.checks.provenance.hidden_execution,
-        new.checks.provenance.hidden_execution,
-    );
-    drift_check(
-        &mut drifts,
-        "provenance.slsa-attestation",
-        old.checks.provenance.slsa_attestation,
-        new.checks.provenance.slsa_attestation,
-    );
-
-    // Suppressions added
-    let old_count = old.suppressions.len();
-    let new_count = new.suppressions.len();
-    if new_count > old_count {
-        drifts.push(PolicyDrift {
-            description: format!(
-                "{} new suppression(s) added (was {old_count}, now {new_count})",
-                new_count - old_count
-            ),
-        });
-    }
-
-    drifts
-}
-
-fn drift_check(drifts: &mut Vec<PolicyDrift>, name: &str, old: CheckLevel, new: CheckLevel) {
-    let weakened = matches!(
-        (old, new),
-        (CheckLevel::Deny, CheckLevel::Warn | CheckLevel::Off)
-            | (CheckLevel::Warn, CheckLevel::Off)
-    );
-    if weakened {
-        drifts.push(PolicyDrift {
-            description: format!(
-                "`{name}` weakened from {old} to {new}",
-                old = level_str(old),
-                new = level_str(new)
-            ),
-        });
-    }
-}
-
-fn drift_pin(drifts: &mut Vec<PolicyDrift>, name: &str, old: PinPolicy, new: PinPolicy) {
-    let weakened = matches!(
-        (old, new),
-        (PinPolicy::Deny, PinPolicy::Warn | PinPolicy::Off) | (PinPolicy::Warn, PinPolicy::Off)
-    );
-    if weakened {
-        drifts.push(PolicyDrift {
-            description: format!(
-                "`{name}` weakened from {old} to {new}",
-                old = pin_str(old),
-                new = pin_str(new)
-            ),
-        });
-    }
-}
-
-fn drift_age(drifts: &mut Vec<PolicyDrift>, name: &str, old: Option<i64>, new: Option<i64>) {
-    match (old, new) {
-        (Some(_), None) => {
-            drifts.push(PolicyDrift {
-                description: format!("`{name}` removed (was set, now absent)"),
-            });
-        }
-        (Some(old_val), Some(new_val)) if new_val < old_val => {
-            drifts.push(PolicyDrift {
-                description: format!("`{name}` shortened from {old_val}s to {new_val}s"),
-            });
-        }
-        _ => {}
-    }
-}
-
-const fn level_str(level: CheckLevel) -> &'static str {
-    match level {
-        CheckLevel::Deny => "deny",
-        CheckLevel::Warn => "warn",
-        CheckLevel::Off => "off",
-    }
-}
-
-const fn pin_str(pin: PinPolicy) -> &'static str {
-    match pin {
-        PinPolicy::Deny => "deny",
-        PinPolicy::Warn => "warn",
-        PinPolicy::Off => "off",
-    }
-}
-
-// ─── Glob matching ───────────────────────────────────────────────────────────
+// ─── Pattern matching ────────────────────────────────────────────────────────
 
 /// Simple glob matching: `*` matches any characters within a segment (no `/`
 /// crossing). The match is case-insensitive. Patterns are expected to be
 /// pre-lowercased at parse time; only the target is lowercased here.
-pub(crate) fn glob_match(pattern: &str, target: &str) -> bool {
-    let target_lower = target.to_lowercase();
-    glob_match_inner(pattern.as_bytes(), target_lower.as_bytes())
+fn glob_match(pattern: &str, target: &str) -> bool {
+    glob_match_inner(pattern.as_bytes(), target.to_lowercase().as_bytes())
 }
 
 const fn glob_match_inner(pattern: &[u8], target: &[u8]) -> bool {
@@ -982,131 +672,21 @@ const fn glob_match_inner(pattern: &[u8], target: &[u8]) -> bool {
     pat_idx == pattern.len()
 }
 
-/// Apply a partial override to a single check level, warning if a deny-level
-/// check is weakened by the override.
-fn apply_level(full: &mut CheckLevel, partial: Option<CheckLevel>, name: &str) {
-    if let Some(v) = partial {
-        if *full == CheckLevel::Deny && v != CheckLevel::Deny {
-            eprintln!("hasp: warning: action override weakens `{name}` from deny");
-        }
-        *full = v;
-    }
+/// `*`, `*/*` and the like: every action.
+fn is_match_all(pattern: &str) -> bool {
+    pattern.bytes().all(|byte| matches!(byte, b'*' | b'/'))
 }
 
-fn apply_partial_checks(full: &mut CheckConfig, partial: &PartialCheckConfig) {
-    apply_top_level_partial(full, partial);
-    if let Some(prov) = &partial.provenance {
-        apply_provenance_partial(&mut full.provenance, prov);
-    }
-}
-
-fn apply_top_level_partial(full: &mut CheckConfig, partial: &PartialCheckConfig) {
-    apply_level(
-        &mut full.expression_injection,
-        partial.expression_injection,
-        "expression-injection",
-    );
-    apply_level(&mut full.permissions, partial.permissions, "permissions");
-    apply_level(
-        &mut full.secret_exposure,
-        partial.secret_exposure,
-        "secret-exposure",
-    );
-    apply_level(
-        &mut full.privileged_triggers,
-        partial.privileged_triggers,
-        "privileged-triggers",
-    );
-    apply_level(
-        &mut full.github_env_writes,
-        partial.github_env_writes,
-        "github-env-writes",
-    );
-    apply_level(
-        &mut full.secrets_inherit,
-        partial.secrets_inherit,
-        "secrets-inherit",
-    );
-    apply_level(
-        &mut full.contains_bypass,
-        partial.contains_bypass,
-        "contains-bypass",
-    );
-    apply_level(
-        &mut full.persist_credentials,
-        partial.persist_credentials,
-        "persist-credentials",
-    );
-    apply_level(
-        &mut full.typosquatting,
-        partial.typosquatting,
-        "typosquatting",
-    );
-    apply_level(
-        &mut full.untrusted_sources,
-        partial.untrusted_sources,
-        "untrusted-sources",
-    );
-    apply_level(
-        &mut full.cross_workflow,
-        partial.cross_workflow,
-        "cross-workflow",
-    );
-    apply_level(&mut full.oidc, partial.oidc, "oidc");
-    apply_level(
-        &mut full.external_artifacts,
-        partial.external_artifacts,
-        "external-artifacts",
-    );
-}
-
-fn apply_provenance_partial(full: &mut ProvenanceCheckConfig, prov: &PartialProvenanceConfig) {
-    apply_level(&mut full.reachability, prov.reachability, "reachability");
-    apply_level(&mut full.signatures, prov.signatures, "signatures");
-    apply_level(&mut full.fresh_commit, prov.fresh_commit, "fresh-commit");
-    apply_level(&mut full.tag_age_gap, prov.tag_age_gap, "tag-age-gap");
-    apply_level(
-        &mut full.repo_reputation,
-        prov.repo_reputation,
-        "repo-reputation",
-    );
-    apply_level(&mut full.recent_repo, prov.recent_repo, "recent-repo");
-    apply_level(&mut full.transitive, prov.transitive, "transitive");
-    apply_level(
-        &mut full.hidden_execution,
-        prov.hidden_execution,
-        "hidden-execution",
-    );
-    apply_level(
-        &mut full.slsa_attestation,
-        prov.slsa_attestation,
-        "slsa-attestation",
-    );
-}
-
-const fn set_all_checks_deny(checks: &mut CheckConfig) {
-    checks.expression_injection = CheckLevel::Deny;
-    checks.permissions = CheckLevel::Deny;
-    checks.secret_exposure = CheckLevel::Deny;
-    checks.privileged_triggers = CheckLevel::Deny;
-    checks.github_env_writes = CheckLevel::Deny;
-    checks.secrets_inherit = CheckLevel::Deny;
-    checks.contains_bypass = CheckLevel::Deny;
-    checks.persist_credentials = CheckLevel::Deny;
-    checks.typosquatting = CheckLevel::Deny;
-    checks.untrusted_sources = CheckLevel::Deny;
-    checks.cross_workflow = CheckLevel::Deny;
-    checks.oidc = CheckLevel::Deny;
-    checks.external_artifacts = CheckLevel::Deny;
-    checks.provenance.reachability = CheckLevel::Deny;
-    checks.provenance.signatures = CheckLevel::Deny;
-    checks.provenance.fresh_commit = CheckLevel::Deny;
-    checks.provenance.tag_age_gap = CheckLevel::Deny;
-    checks.provenance.repo_reputation = CheckLevel::Deny;
-    checks.provenance.recent_repo = CheckLevel::Deny;
-    checks.provenance.transitive = CheckLevel::Deny;
-    checks.provenance.hidden_execution = CheckLevel::Deny;
-    checks.provenance.slsa_attestation = CheckLevel::Deny;
+/// True if a `match:` pattern covers the action `target`. A pattern for a repo
+/// also covers the actions in its subdirectories.
+fn covers(pattern: &str, target: &str) -> bool {
+    is_match_all(pattern)
+        || glob_match(pattern, target)
+        || (pattern.matches('/').count() == 1
+            && target
+                .match_indices('/')
+                .nth(1)
+                .is_some_and(|(end, _)| glob_match(pattern, &target[..end])))
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -1114,6 +694,7 @@ const fn set_all_checks_deny(checks: &mut CheckConfig) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::parse::parse_duration;
     use super::*;
 
     #[test]
@@ -1258,51 +839,6 @@ actions:
     }
 
     #[test]
-    fn suppression_matching() {
-        let yaml = r#"
-version: 1
-ignore:
-  - check: persist-credentials
-    match: "actions/checkout"
-    reason: "v4 cleans up"
-  - check: expression-injection
-    match: "*/*"
-    file: "ci.yml"
-    reason: "schedule only"
-"#;
-        let policy = Policy::parse(yaml, Path::new("test.yml")).expect("parse failed");
-
-        assert!(
-            policy
-                .is_suppressed(
-                    Check::PersistCredentials,
-                    Some("actions/checkout"),
-                    Path::new("any.yml")
-                )
-                .is_some()
-        );
-        assert!(
-            policy
-                .is_suppressed(
-                    Check::PersistCredentials,
-                    Some("other/repo"),
-                    Path::new("any.yml")
-                )
-                .is_none()
-        );
-        assert!(
-            policy
-                .is_suppressed(Check::ExpressionInjection, None, Path::new("ci.yml"))
-                .is_some()
-        );
-        assert!(
-            policy
-                .is_suppressed(Check::ExpressionInjection, None, Path::new("other.yml"))
-                .is_none()
-        );
-    }
-
-    #[test]
     fn effective_list_extend() {
         let builtin = vec!["builtin".to_string()];
         let override_cfg = ListOverride {
@@ -1341,22 +877,6 @@ ignore:
     }
 
     #[test]
-    fn check_level_merge_restrictive() {
-        assert_eq!(
-            CheckLevel::Deny.merge_restrictive(CheckLevel::Off),
-            CheckLevel::Deny
-        );
-        assert_eq!(
-            CheckLevel::Off.merge_restrictive(CheckLevel::Warn),
-            CheckLevel::Warn
-        );
-        assert_eq!(
-            CheckLevel::Off.merge_restrictive(CheckLevel::Off),
-            CheckLevel::Off
-        );
-    }
-
-    #[test]
     fn rejects_unknown_version() {
         let yaml = "version: 99\n";
         let err = Policy::parse(yaml, Path::new("test.yml")).unwrap_err();
@@ -1370,6 +890,273 @@ ignore:
         assert!(err.to_string().contains("Unknown check"));
     }
 
+    fn parsed(yaml: &str) -> Policy {
+        Policy::parse(&format!("version: 1\n{yaml}"), Path::new("test.yml")).expect("parse")
+    }
+
+    #[test]
+    fn typos_and_wrong_types_are_errors() {
+        for (yaml, expected) in [
+            ("pin: [deny]", "`pin` in `policy` must be a string"),
+            ("min-sha-age: 48", "must be a duration with a unit"),
+            (
+                "security-action-min-sha-age: 3600",
+                "must be a duration with a unit",
+            ),
+            ("max-transitive-depth: '9'", "between 1 and 10"),
+            ("max-transitive-depth: 300", "between 1 and 10"),
+            ("chekcs: {}", "Unknown key `chekcs`"),
+            (
+                "checks: {reachability: off}",
+                "Unknown check `reachability`",
+            ),
+            (
+                "checks: {provenance: {oidc: off}}",
+                "Unknown provenance check `oidc`",
+            ),
+            ("checks: {oidc: false}", "`oidc` must be deny, warn, or off"),
+            (
+                "ignore: {check: oidc}",
+                "`ignore` in `policy` must be a list",
+            ),
+            ("ignore:", "`ignore` in `policy` must be a list"),
+            (
+                "actions: {match: a/b}",
+                "`actions` in `policy` must be a list",
+            ),
+            (
+                "oidc: {provider: aws, path: t}",
+                "`oidc` in `policy` must be a list",
+            ),
+            (
+                "oidc: [{provider: awz, path: t}]",
+                "Unknown OIDC provider `awz`",
+            ),
+            (
+                "oidc: [{provider: aws, file: t}]",
+                "Unknown key `file` in `oidc[0]`",
+            ),
+            ("actions: [{match: a/b, cheks: {}}]", "Unknown key `cheks`"),
+            (
+                "actions: [{match: a/b, pin: true}]",
+                "`pin` in `actions[0]`",
+            ),
+            (
+                "actions: [{match: a/b, min-sha-age: 30}]",
+                "must be a duration",
+            ),
+            ("actions: [{pin: warn}]", "requires a `match` field"),
+            (
+                "actions: [{match: a/b, checks: {permissions: off}}]",
+                "`permissions` in `actions[0].checks` has no effect",
+            ),
+            ("trust: {owners: {mode: extend}}", "requires a `list` field"),
+            (
+                "trust: {owners: {mode: extend, list: [1]}}",
+                "must be a string",
+            ),
+            (
+                "trust: {owners: {mode: extend, list: [], x: 1}}",
+                "Unknown key `x`",
+            ),
+            (
+                "ignore: [{check: oidc, match: '*', files: a.yml, reason: r}]",
+                "Unknown key `files` in `ignore[0]`",
+            ),
+            (
+                "ignore: [{check: oidc, match: '*', file: [a.yml], reason: r}]",
+                "`file` in `ignore[0]` must be a string",
+            ),
+            ("ignore: [{check: oidc, match: '*'}]", "requires a `reason`"),
+            (
+                "ignore: [{check: oidc, match: '*', reason: ' '}]",
+                "must not be empty",
+            ),
+            (
+                "ignore: [{check: oidc, match: '*', reason: r, expires: 2026-02-30}]",
+                "must be a date",
+            ),
+            (
+                "ignore: [{check: oidc, match: '*', reason: r, expires: soon}]",
+                "must be a date",
+            ),
+            ("---\nversion: 1", "Expected one YAML document"),
+        ] {
+            let error = Policy::parse(&format!("version: 1\n{yaml}\n"), Path::new("test.yml"))
+                .expect_err(yaml)
+                .to_string();
+            assert!(error.contains(expected), "{yaml}: {error}");
+        }
+    }
+
+    #[test]
+    fn documented_example_is_valid() {
+        let docs = include_str!("../../docs/POLICY.md");
+        let example = docs
+            .split("```yaml")
+            .nth(1)
+            .and_then(|rest| rest.split("```").next())
+            .expect("docs/POLICY.md has a yaml example");
+        let policy = Policy::parse(example, Path::new("docs/POLICY.md")).expect("parse");
+        assert_eq!(policy.actions.len(), 2);
+        assert_eq!(policy.suppressions.len(), 2);
+    }
+
+    #[test]
+    fn alias_bomb_is_refused() {
+        use std::fmt::Write as _;
+        let mut yaml =
+            "trust:\n  owners:\n    mode: extend\n    list:\n      - &a0 [x,x,x,x,x,x,x,x,x,x]\n"
+                .to_string();
+        for level in 1..9 {
+            let previous = vec![format!("*a{}", level - 1); 10].join(",");
+            writeln!(yaml, "      - &a{level} [{previous}]").expect("write to a string");
+        }
+        let error = Policy::parse(&format!("version: 1\n{yaml}"), Path::new("test.yml"))
+            .expect_err("alias bomb")
+            .to_string();
+        assert!(error.contains("alias bomb"), "{error}");
+    }
+
+    #[test]
+    fn repo_pattern_covers_subdirectories() {
+        for (pattern, target, expected) in [
+            ("my-org/tools", "my-org/tools", true),
+            ("my-org/tools", "My-Org/Tools/setup", true),
+            ("my-org/*", "my-org/tools/setup/deep", true),
+            ("my-org/tools/setup", "my-org/tools", false),
+            ("my-org/tools", "my-org/tools-extra", false),
+            ("*", "my-org/tools/setup", true),
+            ("*/*", "my-org/tools/setup", true),
+        ] {
+            assert_eq!(covers(pattern, target), expected, "{pattern} {target}");
+        }
+    }
+
+    // ── Command line versus policy file ──────────────────────────────────
+
+    const RELAXED: &str = "pin: deny\nactions:\n  - match: 'evil/*'\n    pin: off\n    \
+        min-sha-age: 0s\n    checks: {untrusted-sources: off, \
+        provenance: {reachability: off, fresh-commit: off}}\n";
+
+    #[test]
+    fn a_rule_cannot_go_below_the_command_line() {
+        let resolve = |args: crate::cli::Args| {
+            let mut policy = parsed(RELAXED);
+            policy.merge_cli(&args);
+            policy.resolve_for_action("evil", "x", Some("sub"))
+        };
+        let plain = resolve(crate::cli::Args::default());
+        assert_eq!(plain.pin, PinPolicy::Off);
+        assert_eq!(plain.min_sha_age_seconds, Some(0));
+        assert_eq!(plain.checks.provenance.reachability, CheckLevel::Off);
+
+        let paranoid = resolve(crate::cli::Args {
+            paranoid: true,
+            ..crate::cli::Args::default()
+        });
+        assert_eq!(paranoid.pin, PinPolicy::Deny);
+        assert_eq!(paranoid.min_sha_age_seconds, Some(48 * 60 * 60));
+        for check in Check::ALL {
+            assert_eq!(paranoid.checks.level(*check), CheckLevel::Deny, "{check:?}");
+        }
+
+        let aged = resolve(crate::cli::Args {
+            min_sha_age_seconds: Some(3600),
+            ..crate::cli::Args::default()
+        });
+        assert_eq!(aged.min_sha_age_seconds, Some(3600));
+        assert_eq!(aged.checks.provenance.fresh_commit, CheckLevel::Deny);
+        assert_eq!(aged.checks.provenance.reachability, CheckLevel::Off);
+
+        let strict = resolve(crate::cli::Args {
+            strict: true,
+            ..crate::cli::Args::default()
+        });
+        assert_eq!(strict.pin, PinPolicy::Deny);
+    }
+
+    #[test]
+    fn age_flags_apply_with_and_without_a_policy_file() {
+        let root = std::env::temp_dir().join(format!("hasp-age-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".git")).expect("create dirs");
+        let args = |no_policy| crate::cli::Args {
+            min_sha_age_seconds: Some(7),
+            security_action_min_sha_age_seconds: Some(9),
+            no_policy,
+            ..crate::cli::Args::default()
+        };
+        let check = |no_policy| {
+            let (policy, _) = Policy::resolve(&args(no_policy), &root).expect("resolve");
+            assert_eq!(policy.min_sha_age_seconds, Some(7));
+            assert_eq!(policy.security_action_min_sha_age_seconds, Some(9));
+            assert_eq!(policy.checks.provenance.fresh_commit, CheckLevel::Deny);
+        };
+        check(true);
+        check(false);
+        std::fs::write(root.join(".hasp.yml"), "version: 1\n").expect("write policy");
+        check(false);
+        std::fs::remove_dir_all(&root).expect("clean up");
+    }
+
+    // ── Per-action levels ────────────────────────────────────────────────
+
+    fn finding(check: Check, target: Option<&str>) -> AuditFinding {
+        AuditFinding {
+            check,
+            target: target.map(str::to_string),
+            file: PathBuf::from("ci.yml"),
+            severity: crate::audit::Severity::Medium,
+            title: String::new(),
+            detail: String::new(),
+            is_warning: false,
+        }
+    }
+
+    #[test]
+    fn findings_get_the_level_of_their_actions_rule() {
+        let policy = parsed(
+            "checks: {persist-credentials: deny, untrusted-sources: off}\nactions:\n  \
+             - {match: actions/checkout, checks: {persist-credentials: off}}\n  \
+             - {match: 'my-org/*', checks: {persist-credentials: warn, untrusted-sources: warn}}\n",
+        );
+        assert_eq!(
+            policy.scan_checks().untrusted_sources,
+            CheckLevel::Warn,
+            "a rule switches the check on"
+        );
+        let persist = Check::PersistCredentials;
+        let untrusted = Check::UntrustedSources;
+        for (check, target, expected) in [
+            (persist, Some("actions/checkout"), None),
+            (persist, Some("my-org/tools/sub"), Some(true)),
+            (persist, Some("other/x"), Some(false)),
+            (persist, None, Some(false)),
+            (untrusted, Some("my-org/tools"), Some(true)),
+            (untrusted, Some("other/x"), None),
+        ] {
+            let mut findings = vec![finding(check, target)];
+            policy.apply_to_findings(&mut findings, Path::new(""), false);
+            let level = findings.first().map(|f| f.is_warning);
+            assert_eq!(level, expected, "{check:?} {target:?}");
+        }
+    }
+
+    #[test]
+    fn weakening_rules_are_listed_once_each() {
+        let mut policy = parsed(RELAXED);
+        let lines = policy.weakening_rules();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for part in ["evil/*", "`pin`", "`untrusted-sources`", "`reachability`"] {
+            assert!(lines[0].contains(part), "{part}: {lines:?}");
+        }
+        policy.merge_cli(&crate::cli::Args {
+            paranoid: true,
+            ..crate::cli::Args::default()
+        });
+        assert_eq!(policy.weakening_rules(), Vec::<String>::new());
+    }
+
     // ── Integration tests: policy + audit ────────────────────────────────
 
     mod integration {
@@ -1377,7 +1164,7 @@ ignore:
         use crate::audit::{self, AuditFinding};
         use crate::scanner::{ActionRef, RefKind};
         use std::path::PathBuf;
-        use yaml_rust2::YamlLoader;
+        use yaml_rust2::{Yaml, YamlLoader};
 
         fn workflow(src: &str) -> Vec<(PathBuf, Yaml)> {
             let doc = YamlLoader::load_from_str(src)
@@ -1645,10 +1432,7 @@ jobs:
             );
 
             // Apply suppressions
-            findings.retain(|f| {
-                let check_name = f.check;
-                policy.is_suppressed(check_name, None, &f.file).is_none()
-            });
+            policy.apply_to_findings(&mut findings, Path::new(""), false);
 
             assert!(
                 findings.len() < initial_count,
@@ -1876,10 +1660,7 @@ jobs:
 
             // Now apply suppressions - persist-credentials for ci.yml should be removed
             let before = findings.len();
-            findings.retain(|f| {
-                let cn = f.check;
-                policy.is_suppressed(cn, None, &f.file).is_none()
-            });
+            policy.apply_to_findings(&mut findings, Path::new(""), false);
             assert!(
                 findings.len() < before,
                 "suppression should have removed persist-credentials"
@@ -1887,128 +1668,6 @@ jobs:
             assert!(
                 !findings.iter().any(|f| f.title.contains("persist")),
                 "persist-credentials should be gone after suppression"
-            );
-        }
-    }
-
-    // ─── Policy drift tests ──────────────────────────────────────────
-
-    mod drift {
-        use super::*;
-
-        fn parse(yaml: &str) -> Policy {
-            Policy::parse_text(yaml).expect("test policy should parse")
-        }
-
-        #[test]
-        fn no_drift_for_identical_policies() {
-            let p = parse("version: 1\n");
-            let drifts = detect_policy_drift(&p, &p);
-            assert!(drifts.is_empty(), "identical policies should have no drift");
-        }
-
-        #[test]
-        fn detects_weakened_check_level() {
-            let old = parse(
-                "\
-version: 1
-checks:
-  expression-injection: deny
-",
-            );
-            let new = parse(
-                "\
-version: 1
-checks:
-  expression-injection: off
-",
-            );
-            let drifts = detect_policy_drift(&old, &new);
-            assert_eq!(drifts.len(), 1, "should detect one drift");
-            assert!(
-                drifts[0].description.contains("expression-injection"),
-                "should name the weakened check: {}",
-                drifts[0].description
-            );
-            assert!(
-                drifts[0].description.contains("deny") && drifts[0].description.contains("off"),
-                "should describe the change: {}",
-                drifts[0].description
-            );
-        }
-
-        #[test]
-        fn detects_weakened_pin_policy() {
-            let old = parse("version: 1\npin: deny\n");
-            let new = parse("version: 1\npin: warn\n");
-            let drifts = detect_policy_drift(&old, &new);
-            assert!(
-                drifts.iter().any(|d| d.description.contains("pin")),
-                "should detect weakened pin policy"
-            );
-        }
-
-        #[test]
-        fn detects_removed_age_policy() {
-            let old = parse("version: 1\nmin-sha-age: 48h\n");
-            let new = parse("version: 1\n");
-            let drifts = detect_policy_drift(&old, &new);
-            assert!(
-                drifts.iter().any(|d| d.description.contains("min-sha-age")),
-                "should detect removed age policy"
-            );
-        }
-
-        #[test]
-        fn detects_shortened_age_policy() {
-            let old = parse("version: 1\nmin-sha-age: 48h\n");
-            let new = parse("version: 1\nmin-sha-age: 1h\n");
-            let drifts = detect_policy_drift(&old, &new);
-            assert!(
-                drifts.iter().any(|d| d.description.contains("shortened")),
-                "should detect shortened age policy"
-            );
-        }
-
-        #[test]
-        fn detects_added_suppressions() {
-            let old = parse("version: 1\n");
-            let new = parse(
-                "\
-version: 1
-ignore:
-  - check: expression-injection
-    match: \"*\"
-    reason: testing
-",
-            );
-            let drifts = detect_policy_drift(&old, &new);
-            assert!(
-                drifts.iter().any(|d| d.description.contains("suppression")),
-                "should detect added suppressions"
-            );
-        }
-
-        #[test]
-        fn no_drift_for_strengthened_policy() {
-            let old = parse(
-                "\
-version: 1
-checks:
-  persist-credentials: off
-",
-            );
-            let new = parse(
-                "\
-version: 1
-checks:
-  persist-credentials: deny
-",
-            );
-            let drifts = detect_policy_drift(&old, &new);
-            assert!(
-                drifts.is_empty(),
-                "strengthening a check should not be drift"
             );
         }
     }

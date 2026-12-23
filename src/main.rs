@@ -188,8 +188,9 @@ fn run_launcher(args: &cli::Args) -> Result<()> {
 
     // ── Policy drift detection (--diff-base) ─────────────────────────────
     if let Some(ref base) = args.diff_base {
-        check_policy_drift(base, &policy, &canonical_dir);
+        check_policy_drift(base, &policy, &canonical_dir, args.strict)?;
     }
+    let repo_root = git_util::find_repo_root(&canonical_dir);
 
     // Defense-in-depth: verify workflow files haven't been tampered with after
     // git checkout (e.g. by a prior CI step). Skipped with --allow-unsandboxed
@@ -339,8 +340,11 @@ fn run_launcher(args: &cli::Args) -> Result<()> {
     let (audit_findings, suppressed_count) = if run_audit {
         let mut all_findings = scan.audit_findings.clone();
         all_findings.append(&mut provenance_findings);
-        let suppressed = apply_suppressions(&policy, &mut all_findings);
-        (all_findings, suppressed)
+        let suppressed = policy.apply_to_findings(&mut all_findings, &repo_root, args.paranoid);
+        for note in &suppressed.notes {
+            eprintln!("hasp: {}", output::line(note));
+        }
+        (all_findings, suppressed.count)
     } else {
         (Vec::new(), 0)
     };
@@ -429,53 +433,58 @@ fn load_policy(args: &cli::Args, canonical_dir: &Path, announce: bool) -> Result
             eprintln!("hasp: warning: policy disables all security checks");
         }
 
-        if pol.has_broad_suppressions() {
+        if pol.has_broad_suppressions() && !args.paranoid {
             eprintln!(
-                "hasp: warning: policy contains broad suppression patterns (*/*, *) \
-                 — some findings will be silently hidden"
+                "hasp: warning: policy contains broad suppressions — an `ignore:` entry that \
+                 matches every action in every file hides all findings of its check"
             );
+        }
+        for line in pol.weakening_rules() {
+            eprintln!("hasp: warning: {}", output::line(&line));
+        }
+
+        if args.policy_path.is_none() && !args.no_policy {
+            for path in policy::Policy::nested_files(canonical_dir) {
+                eprintln!(
+                    "hasp: WARNING: ignoring {}: only the `.hasp.yml` at the repo root is used. \
+                     Pass `--policy` to use another file.",
+                    path.display()
+                );
+            }
         }
     }
 
     Ok(pol)
 }
 
-/// Compare the current `.hasp.yml` against the version at `diff_base` and
-/// warn loudly if any security checks were weakened.  This catches malicious
-/// PRs that weaken the policy file as part of the same change they're scanning.
-fn check_policy_drift(diff_base: &str, current: &policy::Policy, workflow_dir: &Path) {
-    // Validate the ref BEFORE it reaches `git show` — this runs before
-    // `compute_diff_base_changes` (which validates it too), so without this
-    // guard a `--diff-base=--output=…` style value would be interpreted by git
-    // as an option (argument injection) at this earlier, pre-sandbox call site.
-    if !git_util::is_sane_git_ref(diff_base) {
-        return;
-    }
-    // Find repo root to locate .hasp.yml
-    let repo_root = git_util::find_repo_root(workflow_dir);
-    let policy_path = policy::Policy::policy_path(&repo_root);
-    let relative = policy_path.strip_prefix(&repo_root).unwrap_or(&policy_path);
-    let git_path = format!("{diff_base}:{}", relative.display());
-
-    let output = git_util::git_cmd().args(["show", &git_path]).output();
-
-    let Ok(output) = output else { return };
-    if !output.status.success() {
-        // Policy didn't exist at base — new policy file, nothing to compare.
-        return;
-    }
-    let Ok(old_content) = String::from_utf8(output.stdout) else {
-        return;
+/// Compare the current policy against the version at `diff_base` and warn
+/// loudly if anything was weakened. This catches malicious PRs that weaken the
+/// policy file as part of the same change they're scanning. With `strict`, a
+/// comparison that could not be made is an error.
+fn check_policy_drift(
+    diff_base: &str,
+    current: &policy::Policy,
+    workflow_dir: &Path,
+    strict: bool,
+) -> Result<()> {
+    let drifts = match policy::drift_since(diff_base, workflow_dir, current) {
+        Ok(drifts) => drifts,
+        Err(e) if strict => {
+            return Err(e).context(format!(
+                "cannot check whether the policy was weakened since `{diff_base}`"
+            ));
+        }
+        Err(e) => {
+            eprintln!(
+                "hasp: WARNING: cannot check whether the policy was weakened since \
+                 `{diff_base}`: {}",
+                output::line(&e.to_string())
+            );
+            return Ok(());
+        }
     };
-
-    let Ok(old_policy) = policy::Policy::parse_text(&old_content) else {
-        eprintln!("hasp: warning: could not parse base-branch policy — drift check skipped");
-        return;
-    };
-
-    let drifts = policy::detect_policy_drift(&old_policy, current);
     if drifts.is_empty() {
-        return;
+        return Ok(());
     }
 
     eprintln!();
@@ -484,34 +493,15 @@ fn check_policy_drift(diff_base: &str, current: &policy::Policy, workflow_dir: &
         drifts.len()
     );
     for drift in &drifts {
-        eprintln!("  - {}", drift.description);
+        eprintln!("  - {}", output::line(drift));
     }
     eprintln!("hasp: A malicious PR that weakens the policy file can hide its own findings.");
     eprintln!(
-        "hasp: Require CODEOWNERS review for .hasp.yml, or use --paranoid to override the policy."
+        "hasp: Require CODEOWNERS review for .hasp.yml. With --paranoid every check runs at deny \
+         and broad suppressions are refused, but narrow ones still apply."
     );
     eprintln!();
-}
-
-fn apply_suppressions(policy: &policy::Policy, findings: &mut Vec<audit::AuditFinding>) -> usize {
-    if !policy.has_suppressions() {
-        return 0;
-    }
-
-    let mut suppressed = 0_usize;
-    findings.retain(|f| {
-        if policy
-            .is_suppressed(f.check, f.target.as_deref(), &f.file)
-            .is_some()
-        {
-            suppressed += 1;
-            false
-        } else {
-            true
-        }
-    });
-
-    suppressed
+    Ok(())
 }
 
 /// Compute action ref changes between `diff_base` and HEAD for all workflow files.
@@ -715,7 +705,7 @@ fn run_internal_scan(args: &cli::Args) -> Result<()> {
             &scan.workflow_docs,
             &scan.action_refs,
             &scan.action_docs,
-            &policy.checks,
+            &policy.scan_checks(),
             &policy.trust_lists(),
         );
         if !policy.checks.oidc.is_off() && !args.no_oidc {
@@ -798,16 +788,14 @@ fn run_internal_verify(args: &cli::Args) -> Result<()> {
     let provenance_findings =
         if args.paranoid || args.has_age_policy() || policy.has_any_provenance_check() {
             let mut findings = github::check_provenance_with_api(&client, &results, &policy)?;
-            if args.paranoid
-                || !policy.checks.provenance.transitive.is_off()
-                || !policy.checks.provenance.hidden_execution.is_off()
-            {
+            let levels = policy.scan_checks().provenance;
+            if args.paranoid || !levels.transitive.is_off() || !levels.hidden_execution.is_off() {
                 findings.extend(github::scan_transitive_with_api(
                     &client,
                     &results,
                     transitive_depth(args, &policy),
-                    policy.checks.provenance.transitive,
-                    policy.checks.provenance.hidden_execution,
+                    levels.transitive,
+                    levels.hidden_execution,
                     &policy.trust_lists(),
                 ));
             }

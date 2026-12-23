@@ -19,6 +19,6 @@ pub(crate) use client::{
 };
 pub(crate) use failure::Failure;
 pub(crate) use parallel::{WORKERS, parallel_map};
-pub(crate) use provenance::check_provenance_with_api;
+pub(crate) use provenance::{check_provenance_with_api, parse_iso8601_utc};
 pub(crate) use transitive::scan_transitive_with_api;
 pub(crate) use verify::{VerificationResult, VerificationStatus, skip_verify, verify_all_with_api};

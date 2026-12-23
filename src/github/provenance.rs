@@ -952,7 +952,7 @@ pub(super) fn version_label_for_result(result: &VerificationResult) -> Option<&s
 
 // ─── Date/time utilities ─────────────────────────────────────────────────────
 
-pub(super) fn parse_iso8601_utc(value: &str) -> Option<i64> {
+pub(crate) fn parse_iso8601_utc(value: &str) -> Option<i64> {
     let bytes = value.as_bytes();
     // Accept both "2024-01-01T00:00:00Z" (20 bytes) and
     // "2024-01-01T00:00:00.000Z" (with fractional seconds, variable length).
