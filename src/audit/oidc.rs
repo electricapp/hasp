@@ -877,7 +877,7 @@ jobs:
         let acc = load_trust_policy(OidcProvider::Aws, &path).unwrap();
         let mut findings = Vec::new();
         run(&[], &acc, &mut findings, crate::policy::CheckLevel::Off);
-        assert!(findings.is_empty());
+        assert_eq!(findings, Vec::new());
         let _ = std::fs::remove_file(&path);
     }
 }

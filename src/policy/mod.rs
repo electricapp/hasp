@@ -967,7 +967,7 @@ pub(crate) fn glob_match(pattern: &str, target: &str) -> bool {
     glob_match_inner(pattern.as_bytes(), target_lower.as_bytes())
 }
 
-fn glob_match_inner(pattern: &[u8], target: &[u8]) -> bool {
+const fn glob_match_inner(pattern: &[u8], target: &[u8]) -> bool {
     let mut pat_idx = 0;
     let mut tgt_idx = 0;
     let mut saved_pat = usize::MAX;

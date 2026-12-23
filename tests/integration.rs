@@ -13,15 +13,7 @@ use std::process::Command;
 
 fn hasp_bin() -> PathBuf {
     // cargo test builds the binary in the same target directory
-    let mut path = std::env::current_exe()
-        .expect("cannot determine test binary path")
-        .parent()
-        .expect("test binary has no parent")
-        .parent()
-        .expect("test binary has no grandparent")
-        .to_path_buf();
-    path.push("hasp");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_hasp"))
 }
 
 fn fixtures_dir() -> PathBuf {

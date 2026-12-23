@@ -9,7 +9,7 @@
 #   DOCKER_BUILDKIT=1 docker build -f Dockerfile.selfscan -t hasp-selfscan .
 
 # syntax=docker/dockerfile:1.7
-ARG RUST_VERSION=1.94.0
+ARG RUST_VERSION=1.100.1
 FROM rust:${RUST_VERSION}-bookworm
 
 WORKDIR /src

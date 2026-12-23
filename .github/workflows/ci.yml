@@ -30,8 +30,8 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install 1.94.0 --profile minimal --component clippy
-          rustup default 1.94.0
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup default 1.100.1
 
       - name: Clippy (including test code)
         run: cargo clippy --tests -- -D warnings
@@ -55,8 +55,8 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install 1.94.0 --profile minimal
-          rustup default 1.94.0
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
 
       - name: Build
         run: cargo build --release
@@ -156,7 +156,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal
 
       - name: Install cargo-machete
-        run: cargo install cargo-machete --locked
+        run: cargo install cargo-machete@0.10.1 --locked
 
       - name: Check for unused dependencies
         run: cargo machete

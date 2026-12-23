@@ -235,8 +235,7 @@ pub(crate) fn build(
     for &root_id in &roots {
         let child_scores: Vec<f32> = children_of
             .get(&root_id)
-            .map(|tos| tos.iter().map(|&to| nodes[to].score).collect())
-            .unwrap_or_default();
+            .map_or_default(|tos| tos.iter().map(|&to| nodes[to].score).collect());
         let self_score = nodes[root_id].score;
         nodes[root_id].score = aggregate_score(self_score, &child_scores);
     }

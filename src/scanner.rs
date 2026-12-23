@@ -969,7 +969,7 @@ runs:
         );
 
         let result = scan_directory(&repo.join(".github/workflows")).unwrap();
-        assert!(result.skipped_refs.is_empty());
+        assert_eq!(result.skipped_refs, Vec::new());
         assert_eq!(result.action_refs.len(), 1);
         assert_eq!(result.action_refs[0].owner, "actions");
         assert_eq!(result.action_refs[0].repo, "checkout");
@@ -1003,7 +1003,7 @@ jobs:
         );
 
         let result = scan_directory(&repo.join(".github/workflows")).unwrap();
-        assert!(result.skipped_refs.is_empty());
+        assert_eq!(result.skipped_refs, Vec::new());
         assert_eq!(result.action_refs.len(), 1);
         assert!(
             result

@@ -71,6 +71,8 @@ pub(crate) mod selfcheck;
 #[cfg(feature = "fuzz-exports")]
 pub(crate) mod supply_chain_graph;
 #[cfg(feature = "fuzz-exports")]
+pub(crate) mod tls;
+#[cfg(feature = "fuzz-exports")]
 pub(crate) mod token;
 
 /// Fuzz-only entry points. Only compiled when the fuzz harness crate enables

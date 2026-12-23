@@ -10,17 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// Absolute path to the compiled `hasp` binary that `cargo test` built for
-/// this run. Integration tests can't rely on `$PATH`.
+/// this run. Cargo provides it; the target directory layout is not stable.
 pub(crate) fn hasp_bin() -> PathBuf {
-    let mut path = std::env::current_exe()
-        .expect("test binary path")
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    path.push("hasp");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_hasp"))
 }
 
 /// Static fixture under `tests/fixtures/<name>/`.

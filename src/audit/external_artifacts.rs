@@ -617,6 +617,6 @@ jobs:
             &mut findings,
             crate::policy::CheckLevel::Off,
         );
-        assert!(findings.is_empty());
+        assert_eq!(findings, Vec::new());
     }
 }

@@ -35,15 +35,15 @@ jobs:
 
       - name: Install cargo-audit + cargo-deny
         run: |
-          cargo install cargo-audit --locked
-          cargo install cargo-deny@0.19.5 --locked
+          cargo install cargo-audit@0.23.0 --locked
+          cargo install cargo-deny@0.22.3 --locked
 
       - name: Audit dependencies
         run: cargo audit
 
       # License / bans / advisories / sources policy from deny.toml.
       - name: cargo deny check
-        run: cargo deny check --config deny.toml
+        run: cargo deny --config deny.toml check
 
   self-scan:
     runs-on: ubuntu-latest
@@ -57,8 +57,8 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install 1.94.0 --profile minimal
-          rustup default 1.94.0
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
 
       - name: Build hasp
         env:

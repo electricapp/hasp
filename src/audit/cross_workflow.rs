@@ -661,7 +661,7 @@ fn expr_is_conclusion_gate(s: &str) -> bool {
 /// A top-level disjunction defeats a conclusion gate: satisfying any single
 /// operand runs the job, so the `conclusion == 'success'` operand can be
 /// bypassed.
-fn has_top_level_or(bytes: &[u8]) -> bool {
+const fn has_top_level_or(bytes: &[u8]) -> bool {
     let mut depth: i32 = 0;
     let mut i = 0;
     while i < bytes.len() {
@@ -1801,7 +1801,7 @@ jobs:
         );
         let mut findings = Vec::new();
         run(&[wf], &mut findings, crate::policy::CheckLevel::Off);
-        assert!(findings.is_empty());
+        assert_eq!(findings, Vec::new());
     }
 
     // ─── Adversarial fixture matrix ────────────────────────────────────────

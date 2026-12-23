@@ -355,6 +355,6 @@ mod tests {
         );
         assert_eq!(acceptances.len(), 1);
         assert!(acceptances[0].sub_patterns[0].repo.is_wildcard());
-        assert!(acceptances[0].audiences.is_empty());
+        assert_eq!(acceptances[0].audiences, Vec::<String>::new());
     }
 }

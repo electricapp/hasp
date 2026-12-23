@@ -285,9 +285,9 @@ filesystem:
     #[test]
     fn empty_manifest() {
         let m = StepManifest::parse_text("").unwrap();
-        assert!(m.secrets.is_empty());
-        assert!(m.network_allow.is_empty());
-        assert!(m.writable_dirs.is_empty());
+        assert_eq!(m.secrets.len(), 0);
+        assert_eq!(m.network_allow, Vec::<String>::new());
+        assert_eq!(m.writable_dirs.len(), 0);
     }
 
     #[test]

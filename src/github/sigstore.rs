@@ -749,7 +749,7 @@ mod tests {
         // P-384 SEC1 uncompressed: 0x04 || X(48) || Y(48) = 97 bytes
         assert_eq!(spki.point.len(), 97);
         assert_eq!(spki.point[0], 0x04);
-        assert!(!spki.subject.is_empty());
+        assert_ne!(spki.subject.len(), 0);
     }
 
     #[test]

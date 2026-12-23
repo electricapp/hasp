@@ -2,6 +2,7 @@ use crate::error::{Context, Result, bail};
 use crate::github;
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
+use std::time::Duration;
 
 const GITHUB_REPO: &str = env!("GITHUB_REPO");
 
@@ -42,24 +43,26 @@ pub(crate) fn run() -> Result<()> {
         format!("https://github.com/{GITHUB_REPO}/releases/download/v{version}/{artifact}.sha256");
     println!("  fetching: {url}");
 
-    // Use pinned TLS config to secure the hash fetch against MITM
-    let tls_config =
-        github::create_github_pinned_tls_config().context("Failed to create pinned TLS config")?;
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(15))
-        .tls_config(tls_config)
-        .build();
+    // Pinned TLS secures the hash fetch against MITM
+    let agent = github::create_github_download_agent(Duration::from_secs(15))
+        .context("Failed to create pinned HTTP client")?;
 
-    let body = match agent.get(&url).call() {
-        Ok(resp) => resp.into_string().context("Failed to read release hash")?,
-        Err(ureq::Error::Status(404, _)) => {
-            bail!(
-                "No release found for v{version}. \
-                 This version may not have a published release yet."
-            );
-        }
-        Err(e) => bail!("Failed to fetch release hash: {e}"),
-    };
+    let mut resp = agent
+        .get(&url)
+        .call()
+        .context("Failed to fetch release hash")?;
+    match resp.status().as_u16() {
+        200 => {}
+        404 => bail!(
+            "No release found for v{version}. \
+             This version may not have a published release yet."
+        ),
+        code => bail!("Failed to fetch release hash: status code {code}"),
+    }
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .context("Failed to read release hash")?;
 
     // .sha256 files are formatted as: "<hash>  <filename>\n"
     let expected_hex = body
@@ -104,22 +107,18 @@ fn print_sigstore_identity(version: &str, artifact: &str) {
     let pem_url =
         format!("https://github.com/{GITHUB_REPO}/releases/download/v{version}/{artifact}.pem");
 
-    // Use pinned TLS config to protect the Sigstore PEM fetch against MITM
-    let Ok(tls_config) = github::create_github_pinned_tls_config() else {
+    // Pinned TLS protects the Sigstore PEM fetch against MITM
+    let Ok(agent) = github::create_github_download_agent(Duration::from_secs(10)) else {
         return;
     };
-    let pem_body = match ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(10))
-        .tls_config(tls_config)
-        .build()
-        .get(&pem_url)
-        .call()
-    {
-        Ok(resp) => match resp.into_string() {
-            Ok(body) => body,
-            Err(_) => return,
-        },
-        Err(_) => return,
+    let Ok(mut resp) = agent.get(&pem_url).call() else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    let Ok(pem_body) = resp.body_mut().read_to_string() else {
+        return;
     };
 
     // Extract the base64 payload between PEM markers

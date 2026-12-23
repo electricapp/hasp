@@ -726,7 +726,9 @@ fn parse_upstream_map_str(raw: &str) -> Result<Vec<(String, Vec<SocketAddr>)>> {
 fn build_tls_config() -> Arc<rustls::ClientConfig> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions")
         .with_root_certificates(root_store)
         .with_no_client_auth();
     Arc::new(config)

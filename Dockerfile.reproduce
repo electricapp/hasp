@@ -10,7 +10,7 @@
 #
 # The binary is exported to ./hasp in the current directory.
 
-ARG RUST_VERSION=1.94.0
+ARG RUST_VERSION=1.100.1
 ARG TARGET=x86_64-unknown-linux-musl
 ARG SOURCE_DATE_EPOCH=0
 ARG GITHUB_REPO=electricapp/hasp

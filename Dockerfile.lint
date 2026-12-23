@@ -10,7 +10,7 @@
 # The build fails with the same clippy diagnostics CI would print.
 
 # syntax=docker/dockerfile:1.7
-ARG RUST_VERSION=1.94.0
+ARG RUST_VERSION=1.100.1
 FROM rust:${RUST_VERSION}-bookworm
 
 RUN rustup component add clippy

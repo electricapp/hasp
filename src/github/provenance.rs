@@ -335,7 +335,7 @@ fn check_provenance_with_api_at(
                             tag_name,
                         )
                         .unwrap_or(None);
-                    tag_dates.insert(tag_key.clone(), resolved.clone());
+                    tag_dates.insert(tag_key, resolved.clone());
                     resolved
                 };
 

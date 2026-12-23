@@ -23,6 +23,7 @@ mod sandbox;
 mod scanner;
 mod selfcheck;
 mod supply_chain_graph;
+mod tls;
 mod token;
 
 #[global_allocator]
@@ -52,7 +53,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     maybe_self_stop_for_sandbox();
 
-    rustls::crypto::ring::default_provider()
+    std::sync::Arc::unwrap_or_clone(tls::provider())
         .install_default()
         .expect("rustls CryptoProvider already installed");
 
@@ -81,7 +82,7 @@ fn install_panic_hook() {
 /// If the parent set `HASP_AWAIT_SANDBOX=1` AND the parent process really
 /// is the same `hasp` binary we're running, self-SIGSTOP so the parent
 /// can migrate us into the BPF egress cgroup before any user code runs.
-/// The parent is waiting on us in `waitpid(..., WUNTRACED)` and will
+/// The parent is waiting on us in `waitid(..., WSTOPPED)` and will
 /// `SIGCONT` after migration. The exec→sandbox window is bounded by ld.so
 /// and the Rust runtime init that precedes `main()`; nothing in that
 /// window touches the network.

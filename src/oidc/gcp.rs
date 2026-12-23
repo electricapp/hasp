@@ -57,12 +57,11 @@ pub(crate) fn parse(doc: &Yaml, path: &Path) -> Result<Vec<OidcAcceptance>> {
         .and_then(Yaml::as_hash)
         .and_then(|oidc| oidc.get(&Yaml::String("allowedAudiences".to_string())))
         .and_then(Yaml::as_vec)
-        .map(|vec| {
+        .map_or_default(|vec| {
             vec.iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
 
     let condition = map
         .get(&Yaml::String("attributeCondition".to_string()))

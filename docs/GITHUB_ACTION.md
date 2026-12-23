@@ -55,5 +55,5 @@ jobs:
 | `policy`         | *(auto-detect)*     | Path to `.hasp.yml`, or `"none"` to disable         |
 | `dir`            | `.github/workflows` | Directory to scan                                   |
 | `args`           |                     | Extra CLI flags (e.g. `"--min-sha-age 48h"`)        |
-| `cosign-version` | `v2.4.3`            | Cosign version for Sigstore verification            |
+| `cosign-version` | `v2.6.6`            | Cosign version for Sigstore verification            |
 | `cosign-hash`    | *(pinned hash)*     | SHA256 of cosign binary                             |

@@ -2,13 +2,19 @@ use crate::error::{Context, Result, bail};
 use crate::token::{SecureToken, scrub_string};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use std::io::Read as _;
 use std::net::SocketAddr;
 use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
 };
+use std::time::Duration;
+use ureq::config::Config;
+use ureq::http::{HeaderValue, Uri};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::NextTimeout;
 use yaml_rust2::Yaml;
+
+use super::connector::pinned_agent;
 
 use super::json::{
     api_url, find_tag_in_parsed_list, key_author, key_commit, key_committer, key_date, key_status,
@@ -246,6 +252,7 @@ pub(crate) fn pre_resolve_api() -> Result<Vec<SocketAddr>> {
 /// Restrict this HTTP client to api.github.com DNS resolution.
 /// This reduces accidental egress through `ureq`, but it is not a substitute
 /// for syscall-level network confinement.
+#[derive(Debug)]
 struct PinnedResolver {
     addrs: Vec<SocketAddr>,
 }
@@ -312,22 +319,43 @@ impl ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
-impl ureq::Resolver for PinnedResolver {
-    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
-        if netloc.starts_with("api.github.com:") {
-            Ok(self.addrs.clone())
-        } else {
-            Err(std::io::Error::new(
+impl Resolver for PinnedResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        _config: &Config,
+        _timeout: NextTimeout,
+    ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        if uri.host() != Some("api.github.com") {
+            return Err(ureq::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("DNS denied: only api.github.com is allowed, got {netloc}"),
-            ))
+                format!("DNS denied: only api.github.com is allowed, got {uri}"),
+            )));
         }
+        let mut resolved = self.empty();
+        for addr in &self.addrs {
+            // Fixed-capacity array: `push` would panic past its limit.
+            if resolved.try_push(*addr).is_err() {
+                break;
+            }
+        }
+        Ok(resolved)
     }
+}
+
+/// Agent for downloading release assets from github.com and its CDN: normal DNS,
+/// same SPKI pins as the API client.
+pub(crate) fn create_github_download_agent(timeout: Duration) -> Result<ureq::Agent> {
+    Ok(pinned_agent(
+        create_github_pinned_tls_config()?,
+        DefaultResolver::default(),
+        timeout,
+    ))
 }
 
 /// Create a pinned TLS configuration for GitHub API/releases.
 /// This applies SPKI pinning and strips proxy environment variables.
-pub(crate) fn create_github_pinned_tls_config() -> Result<Arc<rustls::ClientConfig>> {
+fn create_github_pinned_tls_config() -> Result<Arc<rustls::ClientConfig>> {
     // Strip proxy env vars to prevent MITM via environment manipulation.
     for var in &[
         "HTTP_PROXY",
@@ -347,10 +375,16 @@ pub(crate) fn create_github_pinned_tls_config() -> Result<Arc<rustls::ClientConf
 
     let root_store: rustls::RootCertStore =
         webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-    let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store))
-        .build()
-        .map_err(|e| crate::error::Error::new(format!("Failed to build WebPKI verifier: {e}")))?;
-    let tls_config = rustls::ClientConfig::builder()
+    let provider = crate::tls::provider();
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(root_store),
+        Arc::clone(&provider),
+    )
+    .build()
+    .map_err(|e| crate::error::Error::new(format!("Failed to build WebPKI verifier: {e}")))?;
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("Failed to select TLS versions")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { inner: verifier }))
         .with_no_client_auth();
@@ -359,6 +393,33 @@ pub(crate) fn create_github_pinned_tls_config() -> Result<Arc<rustls::ClientConf
 }
 
 // ─── Client ──────────────────────────────────────────────────────────────────
+
+type Response = ureq::http::Response<ureq::Body>;
+
+/// Why a request produced no 2xx response.
+enum CallError {
+    /// GitHub answered with a non-2xx status. The response is kept because its
+    /// headers and body distinguish rate limiting from bad credentials.
+    Status(u16, Box<Response>),
+    /// No usable response: DNS, TCP, TLS or pin mismatch, timeout, redirects.
+    Transport(ureq::Error),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(code, _) => write!(f, "status code {code}"),
+            Self::Transport(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+fn header(resp: &Response, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
 
 pub(crate) struct Client {
     agent: ureq::Agent,
@@ -389,42 +450,22 @@ impl Client {
     /// `Date` and rate-limit headers. Does not consume the call budget.
     pub(crate) fn probe(&self) -> Result<Probe> {
         let url = api_url("rate_limit");
-        let request = self.token.with_unmasked(|plain| {
-            let mut auth_header = format!("Bearer {plain}");
-            let req = self
-                .agent
-                .get(&url)
-                .set("Accept", "application/vnd.github+json")
-                .set("X-GitHub-Api-Version", "2022-11-28")
-                .set("User-Agent", concat!("hasp/", env!("CARGO_PKG_VERSION")))
-                .set("Authorization", &auth_header);
-            scrub_string(&mut auth_header);
-            req
-        });
-
-        match request.call() {
+        match self.send(&url) {
             Ok(resp) => {
-                let status = resp.status();
-                let server_date = resp.header("Date").map(str::to_string);
-                let rate_remaining = resp.header("X-RateLimit-Remaining").map(str::to_string);
-                let _ = resp
-                    .into_reader()
-                    .take(1024 * 64)
-                    .read_to_string(&mut String::new());
-                Ok(Probe {
-                    status,
-                    server_date,
-                    rate_remaining,
-                })
+                let probe = Probe {
+                    status: resp.status().as_u16(),
+                    server_date: header(&resp, "Date"),
+                    rate_remaining: header(&resp, "X-RateLimit-Remaining"),
+                };
+                // Drain the body so the connection can be reused.
+                let _ = Self::read_body(resp);
+                Ok(probe)
             }
-            Err(ureq::Error::Status(code, resp)) => {
-                let server_date = resp.header("Date").map(str::to_string);
-                Ok(Probe {
-                    status: code,
-                    server_date,
-                    rate_remaining: None,
-                })
-            }
+            Err(CallError::Status(status, resp)) => Ok(Probe {
+                status,
+                server_date: header(&resp, "Date"),
+                rate_remaining: None,
+            }),
             Err(e) => bail!("GitHub API connectivity probe failed: {e}"),
         }
     }
@@ -461,14 +502,13 @@ impl Client {
         // Clamp to a sane floor; the CLI validates 1..=3600 but internal
         // callers pass a default, so never allow a zero (= no) timeout.
         let timeout_secs = timeout_secs.clamp(1, 3600);
-        let agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .redirects(5)
-            .tls_config(tls_config)
-            .resolver(PinnedResolver {
+        let agent = pinned_agent(
+            tls_config,
+            PinnedResolver {
                 addrs: resolved_addrs.to_vec(),
-            })
-            .build();
+            },
+            Duration::from_secs(timeout_secs),
+        );
 
         Ok(Self {
             agent,
@@ -511,31 +551,15 @@ impl Client {
         ];
 
         let url = api_url("rate_limit");
-        let request = self.token.with_unmasked(|plain| {
-            let mut auth_header = format!("Bearer {plain}");
-            let req = self
-                .agent
-                .get(&url)
-                .set("Accept", "application/vnd.github+json")
-                .set("X-GitHub-Api-Version", "2022-11-28")
-                .set("User-Agent", concat!("hasp/", env!("CARGO_PKG_VERSION")))
-                .set("Authorization", &auth_header);
-            scrub_string(&mut auth_header);
-            req
-        });
-
-        let Ok(resp) = request.call() else {
+        let Ok(resp) = self.send(&url) else {
             return Vec::new(); // silently skip on any error
         };
 
         // Save header before consuming the response body.
-        let scopes_header = resp.header("X-OAuth-Scopes").map(str::to_string);
+        let scopes_header = header(&resp, "X-OAuth-Scopes");
 
         // Consume the response body so the connection can be reused / closed.
-        let _ = resp
-            .into_reader()
-            .take(1024 * 64)
-            .read_to_string(&mut String::new());
+        let _ = Self::read_body(resp);
 
         let mut warnings = Vec::new();
 
@@ -591,33 +615,50 @@ impl Client {
         Ok(())
     }
 
-    fn get(&self, url: &str) -> Result<ureq::Request> {
+    /// Send an authenticated GET that counts against the call budget.
+    fn get(&self, url: &str) -> Result<std::result::Result<Response, CallError>> {
         self.consume_call_budget()?;
-        let request = self.token.with_unmasked(|plain| {
+        Ok(self.send(url))
+    }
+
+    /// Send an authenticated GET without touching the call budget.
+    fn send(&self, url: &str) -> std::result::Result<Response, CallError> {
+        let auth = self.token.with_unmasked(|plain| {
             let mut auth_header = format!("Bearer {plain}");
-            let req = self
-                .agent
-                .get(url)
-                .set("Accept", "application/vnd.github+json")
-                .set("X-GitHub-Api-Version", "2022-11-28")
-                .set("User-Agent", concat!("hasp/", env!("CARGO_PKG_VERSION")))
-                .set("Authorization", &auth_header);
+            let value = HeaderValue::from_str(&auth_header);
             scrub_string(&mut auth_header);
-            req
+            value
         });
-        Ok(request)
+        let mut auth = auth.map_err(|e| CallError::Transport(ureq::Error::Http(e.into())))?;
+        // Keeps the token out of any `Debug` output of the request.
+        auth.set_sensitive(true);
+
+        let resp = self
+            .agent
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", concat!("hasp/", env!("CARGO_PKG_VERSION")))
+            .header("Authorization", auth)
+            .call()
+            .map_err(CallError::Transport)?;
+        if resp.status().is_success() {
+            Ok(resp)
+        } else {
+            Err(CallError::Status(resp.status().as_u16(), Box::new(resp)))
+        }
     }
 
     /// Read an API response body with a 2 MiB cap to prevent OOM from
-    /// oversized or malicious responses.
-    fn read_body(resp: ureq::Response) -> Result<String> {
+    /// oversized or malicious responses. An oversized body is an error: a
+    /// silently truncated one could still parse as a different document.
+    fn read_body(resp: Response) -> Result<String> {
         const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
-        let mut buf = String::new();
-        resp.into_reader()
-            .take(MAX_RESPONSE_BYTES)
-            .read_to_string(&mut buf)
-            .context("Failed to read GitHub API response body")?;
-        Ok(buf)
+        resp.into_body()
+            .into_with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_string()
+            .context("Failed to read GitHub API response body")
     }
 
     pub(crate) fn verify_commit(&self, owner: &str, repo: &str, sha: &str) -> Result<bool> {
@@ -628,9 +669,9 @@ impl Client {
     pub(crate) fn resolve_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<Option<String>> {
         let url = api_url(&format!("repos/{owner}/{repo}/git/ref/tags/{tag}"));
 
-        let body = match self.get(&url)?.call() {
+        let body = match self.get(&url)? {
             Ok(resp) => Self::read_body(resp)?,
-            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            Err(CallError::Status(404, _)) => return Ok(None),
             Err(e) => bail!("GitHub API error resolving tag {tag}: {e}"),
         };
 
@@ -653,7 +694,7 @@ impl Client {
             let url = api_url(&format!(
                 "repos/{owner}/{repo}/tags?per_page=100&page={page}"
             ));
-            let body = match self.get(&url).ok()?.call() {
+            let body = match self.get(&url).ok()? {
                 Ok(resp) => Self::read_body(resp).ok()?,
                 Err(_) => return None,
             };
@@ -673,7 +714,7 @@ impl Client {
 
     fn get_repo_info(&self, owner: &str, repo: &str) -> Result<RepoInfo> {
         let url = api_url(&format!("repos/{owner}/{repo}"));
-        let body = match self.get(&url)?.call() {
+        let body = match self.get(&url)? {
             Ok(resp) => Self::read_body(resp)?,
             Err(e) => bail!("GitHub API error fetching repo info: {e}"),
         };
@@ -692,9 +733,9 @@ impl Client {
         let url = api_url(&format!(
             "repos/{owner}/{repo}/compare/{default_branch}...{sha}"
         ));
-        let body = match self.get(&url)?.call() {
+        let body = match self.get(&url)? {
             Ok(resp) => Self::read_body(resp)?,
-            Err(ureq::Error::Status(404, _)) => return Ok(ReachabilityStatus::Unreachable),
+            Err(CallError::Status(404, _)) => return Ok(ReachabilityStatus::Unreachable),
             Err(e) => bail!("GitHub API error checking reachability: {e}"),
         };
         let doc = parse_json_doc(&body)?;
@@ -730,9 +771,9 @@ impl Client {
 
     fn get_tag_creation_date(&self, owner: &str, repo: &str, tag: &str) -> Result<Option<String>> {
         let url = api_url(&format!("repos/{owner}/{repo}/git/ref/tags/{tag}"));
-        let body = match self.get(&url)?.call() {
+        let body = match self.get(&url)? {
             Ok(resp) => Self::read_body(resp)?,
-            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            Err(CallError::Status(404, _)) => return Ok(None),
             Err(e) => bail!("GitHub API error resolving tag {tag}: {e}"),
         };
 
@@ -776,17 +817,17 @@ impl Client {
     ) -> Result<Option<String>> {
         const MAX_ATTESTATION_BYTES: u64 = 1024 * 1024;
         let url = api_url(&format!("repos/{owner}/{repo}/attestations/{sha}"));
-        let resp = match self.get(&url)?.call() {
+        let resp = match self.get(&url)? {
             Ok(resp) => resp,
-            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            Err(CallError::Status(404, _)) => return Ok(None),
             Err(e) => bail!("GitHub API error fetching attestation for {owner}/{repo}@{sha}: {e}"),
         };
-        let mut buf = String::new();
-        resp.into_reader()
-            .take(MAX_ATTESTATION_BYTES)
-            .read_to_string(&mut buf)
-            .context("Failed to read attestation response body")?;
-        Ok(Some(buf))
+        resp.into_body()
+            .into_with_config()
+            .limit(MAX_ATTESTATION_BYTES)
+            .read_to_string()
+            .context("Failed to read attestation response body")
+            .map(Some)
     }
 
     fn get_commit_metadata(
@@ -796,24 +837,24 @@ impl Client {
         sha: &str,
     ) -> Result<Option<CommitMetadata>> {
         let url = api_url(&format!("repos/{owner}/{repo}/commits/{sha}"));
-        let body = match self.get(&url)?.call() {
+        let body = match self.get(&url)? {
             Ok(resp) => Self::read_body(resp)?,
             // GitHub returns 404 when the repo exists but the SHA doesn't
             // match any commit, and 422 ("No commit found for SHA") for
             // 40-hex strings that aren't real commits. Treat both as
             // "phantom SHA" so the caller can report it cleanly instead of
             // hard-bailing on 422.
-            Err(ureq::Error::Status(404 | 422, _)) => return Ok(None),
-            Err(ureq::Error::Status(code @ (401 | 403), resp)) => {
-                let remaining = resp.header("x-ratelimit-remaining").map(str::to_string);
-                let body = Self::read_body(resp).unwrap_or_default();
+            Err(CallError::Status(404 | 422, _)) => return Ok(None),
+            Err(CallError::Status(code @ (401 | 403), resp)) => {
+                let remaining = header(&resp, "x-ratelimit-remaining");
+                let body = Self::read_body(*resp).unwrap_or_default();
                 if remaining.as_deref() == Some("0") || body.contains("rate limit") {
                     bail!("GitHub API rate limit exceeded ({code}) — try again later: {body}")
                 }
                 bail!("GitHub API authentication failed ({code}) — check your GITHUB_TOKEN: {body}")
             }
-            Err(ureq::Error::Status(429, resp)) => {
-                let body = Self::read_body(resp).unwrap_or_default();
+            Err(CallError::Status(429, resp)) => {
+                let body = Self::read_body(*resp).unwrap_or_default();
                 bail!("GitHub API rate limit exceeded (429) — try again later: {body}")
             }
             Err(e) => bail!("GitHub API error for {owner}/{repo}@{sha}: {e}"),
@@ -848,7 +889,7 @@ impl Client {
     ) -> Result<AnnotatedTagInfo> {
         let url = api_url(&format!("repos/{owner}/{repo}/git/tags/{tag_sha}"));
 
-        let body = match self.get(&url)?.call() {
+        let body = match self.get(&url)? {
             Ok(resp) => Self::read_body(resp)?,
             Err(e) => bail!("GitHub API error dereferencing tag: {e}"),
         };
@@ -865,9 +906,9 @@ impl Client {
     ) -> Result<Option<String>> {
         let url = api_url(&format!("repos/{owner}/{repo}/contents/{path}?ref={sha}"));
 
-        let body = match self.get(&url)?.call() {
+        let body = match self.get(&url)? {
             Ok(resp) => Self::read_body(resp)?,
-            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            Err(CallError::Status(404, _)) => return Ok(None),
             Err(e) => bail!("GitHub API error fetching action metadata {path}: {e}"),
         };
 
@@ -882,7 +923,7 @@ impl Client {
         head: &str,
     ) -> Result<CompareResult> {
         let url = api_url(&format!("repos/{owner}/{repo}/compare/{base}...{head}"));
-        let body = match self.get(&url)?.call() {
+        let body = match self.get(&url)? {
             Ok(resp) => Self::read_body(resp)?,
             Err(e) => bail!("GitHub API error comparing {owner}/{repo} {base}..{head}: {e}"),
         };
@@ -1060,5 +1101,29 @@ impl Api for Client {
             signed: meta.verified,
             authored_date: meta.authored_date,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_client_never_connects_to_another_host() {
+        let agent = pinned_agent(
+            create_github_pinned_tls_config().unwrap(),
+            PinnedResolver {
+                addrs: vec!["127.0.0.1:9".parse().unwrap()],
+            },
+            Duration::from_secs(5),
+        );
+        for url in [
+            "https://evil.example/",
+            "https://api.github.com.evil.example/",
+        ] {
+            let err = agent.get(url).call().unwrap_err().to_string();
+            assert!(err.contains("DNS denied"), "{url}: {err}");
+        }
     }
 }

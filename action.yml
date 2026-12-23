@@ -105,14 +105,14 @@ inputs:
       Cosign version to install for Sigstore verification.
       Only used when verify is "sigstore" or "slsa".
     required: false
-    default: "v2.4.3"
+    default: "v2.6.6"
 
   cosign-hash:
     description: >
       SHA256 of the cosign binary. Verified before execution.
       Update when changing cosign-version.
     required: false
-    default: "caaad125acef1cb81d58dcdc454a1e429d09a750d1e9e2b3ed1aed8964454708"
+    default: "5fa3aa8eb78b8bdb29f129ee080a7581b411fa2240e270174f8b0ce18ef78905"
 
 outputs:
   exit-code:

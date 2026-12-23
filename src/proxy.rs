@@ -586,12 +586,10 @@ fn handle_connection(
             let repo_info = client.get_repo_info(&fields[2], &fields[3])?;
             let stars = repo_info
                 .stargazers_count
-                .map(|value| value.to_string())
-                .unwrap_or_default();
+                .map_or_default(|value| value.to_string());
             let forks = repo_info
                 .forks_count
-                .map(|value| value.to_string())
-                .unwrap_or_default();
+                .map_or_default(|value| value.to_string());
             write_response(
                 stream,
                 "REPO_INFO",

@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  RUST_TOOLCHAIN: "1.94.0"
+  RUST_TOOLCHAIN: "1.100.1"
 
 concurrency:
   group: ${{ github.workflow }}
@@ -36,8 +36,8 @@ jobs:
 
       - name: Install cargo-audit + cargo-deny
         run: |
-          cargo install cargo-audit@0.21.2 --locked
-          cargo install cargo-deny@0.19.5 --locked
+          cargo install cargo-audit@0.23.0 --locked
+          cargo install cargo-deny@0.22.3 --locked
 
       - name: Advisory + yanked audit (committed lockfile)
         run: |
@@ -45,4 +45,4 @@ jobs:
           cargo audit --deny yanked
 
       - name: License / bans / sources policy
-        run: cargo deny check --config deny.toml
+        run: cargo deny --config deny.toml check

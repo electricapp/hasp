@@ -1,4 +1,5 @@
 mod client;
+mod connector;
 mod json;
 mod provenance;
 mod sigstore;
@@ -8,7 +9,7 @@ mod verify;
 
 pub(crate) use client::{
     Api, Client, CompareResult, DEFAULT_HTTP_TIMEOUT_SECS, ReachabilityStatus, RepoInfo,
-    create_github_pinned_tls_config, pre_resolve_api,
+    create_github_download_agent, pre_resolve_api,
 };
 pub(crate) use provenance::check_provenance_with_api;
 pub(crate) use transitive::scan_transitive_with_api;

@@ -7,7 +7,7 @@ binary, reproducing a release, and integrating into CI.
 
 | Tool     | Version | Purpose                                    |
 | -------- | ------- | ------------------------------------------ |
-| Rust     | 1.94.0+ | Build from source                          |
+| Rust     | 1.100.1+ | Build from source                          |
 | Docker   | 20+     | Reproducible builds                        |
 | `cosign` | 2.x     | Sigstore signature verification (optional) |
 | `gh`     | 2.x     | SLSA provenance verification (optional)    |
@@ -132,7 +132,7 @@ that tag. If they don't, something is wrong -- file an issue.
 
 | Mechanism                       | Why                                                                                 |
 | ------------------------------- | ----------------------------------------------------------------------------------- |
-| Pinned Rust version (`1.94.0`)  | Different compiler versions produce different code                                  |
+| Pinned Rust version (`1.100.1`)  | Different compiler versions produce different code                                  |
 | `SOURCE_DATE_EPOCH=0`           | Zeroes out timestamps embedded by the compiler                                      |
 | `RUSTFLAGS --remap-path-prefix` | Normalizes absolute paths so `/home/you/hasp` and `/build` produce identical output |
 | musl static linking             | No dynamic linker paths baked into the binary                                       |
