@@ -348,7 +348,7 @@ pub(crate) fn print_upstream_changes(results: &[CompareResult]) {
         let shown = cr.commit_summaries.len().min(max_summaries);
         let remaining = (cr.ahead_by as usize).saturating_sub(shown);
         if remaining > 0 {
-            println!("    ... and {remaining} more");
+            say!("    ... and {remaining} more");
         }
 
         if !cr.html_url.is_empty() {

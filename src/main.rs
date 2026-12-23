@@ -222,7 +222,10 @@ fn run_launcher(args: &cli::Args) -> Result<()> {
     if args.verbose {
         eprintln!(
             "hasp: settings: strict={} paranoid={} no_verify={} max_transitive_depth={}",
-            args.strict, args.paranoid, args.no_verify, args.max_transitive_depth
+            args.strict,
+            args.paranoid,
+            args.no_verify,
+            transitive_depth(args, &policy)
         );
     }
     let exe = std::env::current_exe().context("Cannot resolve current executable path")?;
@@ -769,6 +772,13 @@ fn run_internal_scan(args: &cli::Args) -> Result<()> {
     Ok(())
 }
 
+/// The command line wins over `.hasp.yml`, which wins over the default.
+fn transitive_depth(args: &cli::Args, policy: &policy::Policy) -> u8 {
+    args.max_transitive_depth
+        .or(policy.max_transitive_depth)
+        .unwrap_or(3)
+}
+
 fn run_internal_verify(args: &cli::Args) -> Result<()> {
     sandbox::phase1_deny_writes_and_syscalls(
         args.allow_unsandboxed,
@@ -815,7 +825,7 @@ fn run_internal_verify(args: &cli::Args) -> Result<()> {
                 findings.extend(github::scan_transitive_with_api(
                     &client,
                     &results,
-                    args.max_transitive_depth,
+                    transitive_depth(args, &policy),
                     policy.checks.provenance.transitive,
                     policy.checks.provenance.hidden_execution,
                     &policy.trust_lists(),
@@ -1066,9 +1076,8 @@ fn build_child_command(exe: &Path, args: &cli::Args) -> Command {
     if let Some(secs) = args.timeout_seconds {
         cmd.arg("--timeout").arg(format!("{secs}"));
     }
-    if args.max_transitive_depth != 3 {
-        cmd.arg("--max-transitive-depth")
-            .arg(format!("{}", args.max_transitive_depth));
+    if let Some(depth) = args.max_transitive_depth {
+        cmd.arg("--max-transitive-depth").arg(depth.to_string());
     }
     for (provider, path) in &args.oidc_policies {
         cmd.arg("--oidc-policy")
@@ -1159,5 +1168,17 @@ mod tests {
 
         // Pinning a tag for the first time leaves no SHA to compare with.
         assert_eq!(sha_changes(&[action("v4")], &[&a]), Vec::new());
+    }
+
+    #[test]
+    fn transitive_depth_prefers_the_command_line_then_the_policy() {
+        let mut args = cli::Args::default();
+        let mut policy = policy::Policy::default();
+        assert_eq!(transitive_depth(&args, &policy), 3);
+        policy.max_transitive_depth = Some(5);
+        assert_eq!(transitive_depth(&args, &policy), 5);
+        // Even when it names the default.
+        args.max_transitive_depth = Some(3);
+        assert_eq!(transitive_depth(&args, &policy), 3);
     }
 }

@@ -75,7 +75,8 @@ pub(crate) struct Args {
     pub(crate) allow_unsandboxed: bool,
     pub(crate) policy_path: Option<PathBuf>,
     pub(crate) no_policy: bool,
-    pub(crate) max_transitive_depth: u8,
+    /// `None` when not given, so that `.hasp.yml` or the default applies.
+    pub(crate) max_transitive_depth: Option<u8>,
     /// Launcher-mode `--diff-base <ref>` (policy drift + SHA-change check).
     pub(crate) diff_base: Option<String>,
     /// `hasp diff <base>` positional argument.
@@ -120,7 +121,7 @@ impl Default for Args {
             allow_unsandboxed: false,
             policy_path: None,
             no_policy: false,
-            max_transitive_depth: 3,
+            max_transitive_depth: None,
             diff_base: None,
             diff_subcommand_base: None,
             oidc_policies: Vec::new(),
@@ -424,7 +425,7 @@ fn parse_scanner_args(args: &mut Args, mut iter: impl Iterator<Item = String>) {
                     eprintln!("hasp: --max-transitive-depth must be between 1 and 10");
                     std::process::exit(2);
                 }
-                args.max_transitive_depth = depth;
+                args.max_transitive_depth = Some(depth);
             }
             "--diff-base" => {
                 args.diff_base = Some(iter.next().unwrap_or_else(|| {
