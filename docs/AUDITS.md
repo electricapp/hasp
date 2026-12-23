@@ -4,9 +4,12 @@
 - **Workflow integrity check** (`src/integrity.rs`): Computes the git blob hash of each workflow file and compares it with `HEAD`; detects post-checkout tampering by prior CI steps
 
 ## Pin verification
-- Every `uses:` is pinned to a full 40-char SHA (not a mutable tag/branch)
+- Every `uses:` is pinned to a full 40-char SHA (not a mutable tag/branch).
+  Values are read the way the Actions runner reads them (`owner//repo@ref` and
+  `owner\repo@ref` both mean `owner/repo`), in the places GitHub reads them:
+  jobs, their steps, and the steps of composite actions
 - The SHA actually exists in the upstream repo (catches phantom commits)
-- Inline `# vX.Y.Z` comments match the tag the SHA is actually from
+- Inline `# vX.Y.Z` or `# X.Y.Z` comments match the tag the SHA is actually from
 - Mutable refs get suggested pin replacements with resolved SHAs
 
 ## Commit provenance (`--paranoid`)
@@ -20,24 +23,47 @@
 - A check GitHub could not answer (outage, rate limit, hasp's own limit of 300 API calls per run) is reported as "Could not check", at the level of the check. It never counts as a pass
 
 ## Static audit (`--paranoid`)
-- `${{ }}` expression injection in `run:` blocks (CRIT) and `with:` inputs (HIGH)
-- `pull_request_target` / `workflow_run` + attacker-controlled checkout detection
-- Dangerous `GITHUB_ENV` / `GITHUB_PATH` writes (CRIT with injection, MED otherwise)
+- `${{ }}` expression injection in `run:` blocks (CRIT) and in the `with:` of
+  steps and reusable workflow calls (HIGH). Includes values passed through
+  `env:` and whole objects (`toJSON(github.event)`); expressions that can only
+  produce `true` or `false`, such as `contains(...)`, are not reported
+- `pull_request_target` / `workflow_run` + attacker-controlled checkout detection,
+  including `refs/pull/<number>/...` and `merge_commit_sha`
+- Dangerous `GITHUB_ENV` / `GITHUB_PATH` writes (CRIT with injection, MED
+  otherwise), in bash, PowerShell, cmd and Python syntax
 - `secrets: inherit` on reusable workflow calls (exposes all secrets)
-- Bypassable `contains()` checks on attacker-controlled contexts
+- Bypassable `contains()` checks on attacker-controlled contexts (substring
+  matches only; looking a value up in a list is exact)
 - `actions/checkout` without `persist-credentials: false` (token left on disk)
-- Secret-to-action visibility mapping for third-party actions
-- Excessive `GITHUB_TOKEN` permissions (`contents: write`, `packages: write`, etc.)
+- Secret-to-action visibility mapping for third-party actions and `docker://`
+  steps. Passing the whole `secrets` context counts as every secret
+- Excessive `GITHUB_TOKEN` permissions (`contents: write`, `packages: write`,
+  etc.). `attestations`, `checks`, `issues`, `pages`, `pull-requests` and
+  `statuses` write access is reported (MED) only when granted at the top level
 - Missing top-level `permissions: {}` block
 - Unverified action sources (non-GitHub-official publishers)
 - Popular-action typosquatting lookalikes (`action/checkout` vs `actions/checkout`)
 
+Local reusable workflows and local actions are checked with the triggers and
+token permissions of whatever calls them, through any number of levels. A job's
+own `permissions:` decides its access, then the workflow's; with neither, hasp
+assumes write access. The steps of local composite actions get the same checks as
+workflow steps.
+
 ## Container images
-- `docker://` step images, job containers, and service containers
+- `docker://` step images, job containers, service containers, and the image of
+  local docker actions
 - Digest-pinned (`@sha256:...`) vs mutable tag detection
 
 ## Unauditable references
+Each of these fails the scan:
 - Remote reusable workflows (not transitively scanned)
+- `uses:` values hasp cannot interpret
+- Files it did not scan: symlinks that lead out of the scanned directory,
+  directories more than 5 levels deep, and YAML documents after the first one in
+  a file
+
+What is scanned transitively:
 - Local composite actions (transitively scanned when resolvable)
 - Remote composite actions (transitively audited when metadata is fetchable; default depth 3, configurable via `--max-transitive-depth` or `max-transitive-depth` in `.hasp.yml`). When the depth limit is reached, scanning stops silently for that branch — no warning or error is emitted. Increase the limit if you need deeper visibility into nested dependency chains.
 
@@ -50,8 +76,12 @@
 - `pull_request`-triggered workflow uploads an artifact that a privileged
   `workflow_run`-triggered workflow downloads (tj-actions / Ultralytics
   pattern) — CRIT
-- `workflow_run` trigger without an explicit `workflows:` allowlist or
-  `types: [completed]` guard in a privileged workflow — HIGH
+- `workflow_run` trigger without an explicit `workflows:` allowlist, or without
+  an `if: github.event.workflow_run.conclusion == 'success'` gate, in a
+  privileged workflow — HIGH. The gate has to cover every step that downloads
+  upstream artifacts or checks out upstream code; a workflow with no such step
+  needs it on every job. `types: [completed]` is not a gate: it also fires for
+  failed runs
 - Privileged `workflow_run` workflow reads
   `github.event.workflow_run.*` fields that are attacker-controlled when
   the upstream was PR-triggered — HIGH
@@ -88,8 +118,15 @@ Azure federated credentials.
   install --git` against unpinned third-party artifacts
 - Severity calibrates to context: CRIT for privileged + PR-triggered,
   HIGH for privileged-or-PR, MED otherwise
-- SHA-pinned `raw.githubusercontent.com` URLs are exempt (equivalent
+- GitHub URLs that select content by full commit SHA are exempt (equivalent
   provenance to `uses:@<sha>`)
+- A download is also exempt when the next command that uses the file checks it by
+  name (`echo "<sum>  file" | sha256sum --check`, `file.sha256`, `gpg --verify`,
+  `cosign verify-blob`) and a failed check stops the script. If hasp cannot tell
+  which file is checked, as with `sha256sum -c checksums.txt`, it reports the
+  download
+- Requests to localhost, and ones that only send data or discard the response,
+  are not downloads
 
 ## SLSA attestation verification (`--paranoid`)
 
