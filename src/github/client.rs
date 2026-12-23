@@ -463,6 +463,7 @@ pub(crate) fn create_github_download_agent(timeout: Duration) -> Result<ureq::Ag
         create_github_pinned_tls_config()?,
         DefaultResolver::default(),
         timeout,
+        MAX_REDIRECTS,
     ))
 }
 
@@ -521,6 +522,19 @@ impl std::fmt::Display for CallError {
     }
 }
 
+/// Where a redirect leads, if that is still the API. The token goes with it, so
+/// any other address is refused.
+fn redirect_target(status: u16, resp: &Response) -> Option<String> {
+    if !matches!(status, 301 | 302 | 307 | 308) {
+        return None;
+    }
+    let location = header(resp, "location")?;
+    if location.starts_with('/') && !location.starts_with("//") {
+        return Some(api_url(&location[1..]));
+    }
+    location.starts_with(&api_url("")).then_some(location)
+}
+
 fn header(resp: &Response, name: &str) -> Option<String> {
     resp.headers()
         .get(name)
@@ -538,6 +552,9 @@ enum Answer {
 /// One URL's cache slot. Its lock is held while the request is in flight, so
 /// workers that want the same URL wait for one request instead of sending more.
 type Slot = Arc<Mutex<Option<std::result::Result<Answer, Failure>>>>;
+
+/// Redirects followed for one request. GitHub sends one for a renamed repository.
+const MAX_REDIRECTS: u32 = 5;
 
 /// How often a request is repeated after a failure that may be temporary.
 const MAX_RETRIES: u32 = 2;
@@ -639,6 +656,8 @@ impl Client {
                 addrs: resolved_addrs.to_vec(),
             },
             timeout,
+            // `fetch` follows them, so that each one is checked and counted.
+            0,
         );
         Ok(Self::with_agent(
             agent, token, call_count, max_calls, timeout,
@@ -799,10 +818,13 @@ impl Client {
         let deadline = Instant::now() + self.timeout;
         let mut backoff = RETRY_BACKOFF;
         let mut retries_left = MAX_RETRIES;
+        let mut redirects_left = MAX_REDIRECTS;
+        let mut url = url.to_string();
         loop {
+            // GitHub counts every hop of a redirect against its rate limit too.
             self.consume_call_budget()?;
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let failed = match self.send(url, remaining).and_then(|resp| {
+            let failed = match self.send(&url, remaining).and_then(|resp| {
                 let body = read_body(resp, limit).map_err(CallError::Transport)?;
                 Ok(Answer::Found(body.into()))
             }) {
@@ -812,7 +834,18 @@ impl Client {
                     let _ = read_body(*resp, MAX_ERROR_BODY_BYTES);
                     return Ok(Answer::Missing);
                 }
-                Err(err) => err.classify(url),
+                Err(CallError::Status(status, resp)) => {
+                    if let Some(next) = redirect_target(status, &resp)
+                        && redirects_left > 0
+                    {
+                        let _ = read_body(*resp, MAX_ERROR_BODY_BYTES);
+                        redirects_left -= 1;
+                        url = next;
+                        continue;
+                    }
+                    CallError::Status(status, resp).classify(&url)
+                }
+                Err(err) => err.classify(&url),
             };
             let wait = failed.retry_after.unwrap_or(backoff);
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1167,6 +1200,7 @@ mod tests {
                 addrs: vec!["127.0.0.1:9".parse().unwrap()],
             },
             Duration::from_secs(5),
+            0,
         );
         for url in [
             "https://evil.example/",
@@ -1306,6 +1340,7 @@ mod tests {
 
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_redirects(0)
             .max_idle_connections_per_host(super::super::parallel::WORKERS)
             .build();
         let agent = ureq::Agent::with_parts(
@@ -1433,6 +1468,51 @@ mod tests {
             let (client, _) = start(9, LONG, move |_, _| reply(200, commit(author, committer)));
             let signals = client.get_commit_signals("a", "b", SHA).unwrap();
             assert_eq!(signals.commit_date.as_deref(), Some(new));
+        }
+    }
+
+    #[test]
+    fn redirects_are_counted_and_stay_on_the_api() {
+        let moved = |location: &'static str| Reply {
+            status: 301,
+            headers: location,
+            body: "{}".into(),
+        };
+        // A renamed repository: found, for two calls.
+        let (client, github) = start(9, LONG, move |url, _| match url {
+            u if u.starts_with("/repos/") => {
+                moved("location: https://api.github.com/repositories/1/commits/x\r\n")
+            }
+            _ => reply(200, commit("2024-01-01T00:00:00Z", "2024-01-01T00:00:00Z")),
+        });
+        assert!(client.get_commit_signals("a", "b", SHA).unwrap().exists);
+        assert_eq!(github.requests()[1], "/repositories/1/commits/x");
+        assert_eq!(client.call_count.load(Ordering::Relaxed), 2);
+
+        // The hop does not fit the budget.
+        let (client, github) = start(1, LONG, move |_, _| moved("location: /elsewhere\r\n"));
+        assert_eq!(
+            failure(client.get_commit_signals("a", "b", SHA)),
+            Some(Failure::Budget)
+        );
+        assert_eq!(github.requests().len(), 1);
+
+        // A loop ends, and no other host is ever asked.
+        for (location, requests) in [
+            ("location: /again\r\n", 1 + MAX_REDIRECTS as usize),
+            ("location: https://evil.example/\r\n", 1),
+            ("location: https://api.github.com.evil.example/\r\n", 1),
+            ("location: https://api.github.com@evil.example/\r\n", 1),
+            ("location: //evil.example/\r\n", 1),
+            ("location: http://api.github.com/x\r\n", 1),
+        ] {
+            let (client, github) = start(99, LONG, move |_, _| moved(location));
+            assert_eq!(
+                failure(client.get_commit_signals("a", "b", SHA)),
+                Some(Failure::Unavailable),
+                "{location}"
+            );
+            assert_eq!(github.requests().len(), requests, "{location}");
         }
     }
 

@@ -18,29 +18,25 @@ use ureq::unversioned::transport::{
     TransportAdapter,
 };
 
-const MAX_REDIRECTS: u32 = 5;
-
 /// Build an agent whose every connection uses `tls` (and therefore its pinned
 /// certificate verifier).
 ///
-/// Three ureq 3 defaults are overridden on purpose:
+/// Two ureq 3 defaults are overridden on purpose:
 ///  * `proxy` is read from the environment by default, which would route pinned
 ///    traffic through whatever `HTTPS_PROXY` an earlier CI step exported.
-///  * `Authorization` is dropped on *every* redirect by default. GitHub answers
-///    301 for renamed repositories, so same-host redirects must keep it.
-///    Cross-host redirects still lose it.
 ///  * Non-2xx statuses become errors that discard the response, but callers
 ///    need its headers and body to tell rate limiting from bad credentials.
 pub(super) fn pinned_agent(
     tls: Arc<ClientConfig>,
     resolver: impl Resolver,
     timeout: Duration,
+    max_redirects: u32,
 ) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .https_only(true)
         .proxy(None)
-        .max_redirects(MAX_REDIRECTS)
-        .redirect_auth_headers(RedirectAuthHeaders::SameHost)
+        .max_redirects(max_redirects)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
         .http_status_as_error(false)
         .timeout_global(Some(timeout))
         .max_idle_connections_per_host(super::parallel::WORKERS)
@@ -149,6 +145,7 @@ mod tests {
             Arc::new(tls),
             DefaultResolver::default(),
             Duration::from_secs(5),
+            0,
         )
     }
 
@@ -167,11 +164,8 @@ mod tests {
         let config = agent.config();
         assert!(config.proxy().is_none(), "environment proxies must be off");
         assert!(
-            matches!(
-                config.redirect_auth_headers(),
-                RedirectAuthHeaders::SameHost
-            ),
-            "renamed repositories redirect and still need the token"
+            matches!(config.redirect_auth_headers(), RedirectAuthHeaders::Never),
+            "ureq must never carry the token to another URL by itself"
         );
         assert!(config.https_only(), "plaintext must stay disabled");
     }
