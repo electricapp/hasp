@@ -457,7 +457,7 @@ fn apply_landlock_step(writable_dirs: &[std::path::PathBuf]) -> Result<()> {
 fn apply_seccomp_step() -> Result<()> {
     let deny = libc::SECCOMP_RET_ERRNO | u32::try_from(libc::EPERM).expect("EPERM is positive");
     install_seccomp_filter(
-        &seccomp_program(&[ESCAPE_SYSCALLS], SocketRule::InternetAndUnix, deny),
+        &seccomp_program(&[ESCAPE_SYSCALLS], SocketRule::Step, deny),
         "step",
     )
 }
@@ -517,6 +517,11 @@ enum SocketRule {
     /// exactly these. Everything else (ICMP, raw, vsock, SCTP, …) would leave
     /// the machine unfiltered.
     InternetAndUnix,
+    /// The same, plus read-only access to the machine's own network interfaces
+    /// (route netlink), which `os.networkInterfaces()` in Node and
+    /// `getifaddrs(3)` use. It never leaves the machine, and changing anything
+    /// takes `CAP_NET_ADMIN`, which a step doesn't have.
+    Step,
 }
 
 #[cfg(target_os = "linux")]
@@ -600,7 +605,21 @@ fn seccomp_program(
         program.push(refuse);
     }
 
-    if sockets == SocketRule::InternetAndUnix {
+    let socket_nr = u32::try_from(libc::SYS_socket).expect("syscall numbers fit in u32");
+    if sockets == SocketRule::Step {
+        program.extend([
+            bpf_jeq(socket_nr, 0, 5),
+            bpf_stmt(LD_ABS_W, ARG0),
+            bpf_jeq(libc::AF_NETLINK.cast_unsigned(), 0, 3),
+            bpf_stmt(LD_ABS_W, ARG2),
+            bpf_jeq(libc::NETLINK_ROUTE.cast_unsigned(), 0, 1),
+            allow,
+            // Everything else goes on to the rules below.
+            bpf_stmt(LD_ABS_W, NR),
+        ]);
+    }
+
+    if sockets != SocketRule::ByList {
         const SOCK_TYPE_MASK: u32 = 0xf; // the rest is SOCK_CLOEXEC / SOCK_NONBLOCK
         const fn k(value: libc::c_int) -> u32 {
             value.cast_unsigned()
@@ -624,8 +643,7 @@ fn seccomp_program(
             refuse,
         ];
         let len = u8::try_from(rule.len()).expect("the rule is a dozen instructions");
-        let nr = u32::try_from(libc::SYS_socket).expect("syscall numbers fit in u32");
-        program.push(bpf_jeq(nr, 0, len));
+        program.push(bpf_jeq(socket_nr, 0, len));
         program.extend(rule);
     }
 
@@ -800,7 +818,11 @@ mod tests {
     #[test]
     fn every_filter_kills_foreign_architectures() {
         const AUDIT_ARCH_I386: u32 = 0x4000_0003;
-        for rule in [SocketRule::ByList, SocketRule::InternetAndUnix] {
+        for rule in [
+            SocketRule::ByList,
+            SocketRule::InternetAndUnix,
+            SocketRule::Step,
+        ] {
             let program = seccomp_program(&[ESCAPE_SYSCALLS], rule, KILL);
             assert_eq!(
                 verdict(&program, AUDIT_ARCH_I386, nr(libc::SYS_read), [0; 3]),
@@ -828,47 +850,59 @@ mod tests {
     fn socket_rule_admits_only_what_the_egress_hooks_filter() {
         use libc::{
             AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_UNIX, AF_VSOCK, IPPROTO_ICMP,
-            IPPROTO_SCTP, IPPROTO_TCP, IPPROTO_UDP, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
-            SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
+            IPPROTO_SCTP, IPPROTO_TCP, IPPROTO_UDP, NETLINK_NETFILTER, NETLINK_ROUTE, SOCK_CLOEXEC,
+            SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
         };
-        let program = seccomp_program(&[ESCAPE_SYSCALLS], SocketRule::InternetAndUnix, KILL);
-        let socket = |args| verdict(&program, AUDIT_ARCH_NATIVE, nr(libc::SYS_socket), args);
+        for (rule, netlink) in [
+            (SocketRule::InternetAndUnix, KILL),
+            (SocketRule::Step, ALLOW),
+        ] {
+            let program = seccomp_program(&[ESCAPE_SYSCALLS], rule, KILL);
+            let socket = |args| verdict(&program, AUDIT_ARCH_NATIVE, nr(libc::SYS_socket), args);
+            assert_eq!(socket([AF_NETLINK, SOCK_RAW, NETLINK_ROUTE]), netlink);
 
-        for args in [
-            [AF_UNIX, SOCK_STREAM, 0],
-            [AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0],
-            [AF_UNIX, SOCK_SEQPACKET, 0],
-            [AF_INET, SOCK_STREAM, 0],
-            [
-                AF_INET,
-                SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
-                IPPROTO_TCP,
-            ],
-            [AF_INET6, SOCK_STREAM, IPPROTO_TCP],
-            [AF_INET, SOCK_DGRAM, 0],
-            [AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP],
-        ] {
-            assert_eq!(socket(args), ALLOW, "socket{args:?} must stay allowed");
+            for args in [
+                [AF_UNIX, SOCK_STREAM, 0],
+                [AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0],
+                [AF_UNIX, SOCK_SEQPACKET, 0],
+                [AF_INET, SOCK_STREAM, 0],
+                [
+                    AF_INET,
+                    SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
+                    IPPROTO_TCP,
+                ],
+                [AF_INET6, SOCK_STREAM, IPPROTO_TCP],
+                [AF_INET, SOCK_DGRAM, 0],
+                [AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP],
+            ] {
+                assert_eq!(socket(args), ALLOW, "socket{args:?} must stay allowed");
+            }
+            for args in [
+                [AF_INET, SOCK_DGRAM, IPPROTO_ICMP],
+                [AF_INET, SOCK_RAW, 253],
+                [AF_INET6, SOCK_RAW, IPPROTO_TCP],
+                [AF_INET, SOCK_STREAM, IPPROTO_SCTP],
+                [AF_INET, SOCK_STREAM, IPPROTO_UDP],
+                [AF_INET, SOCK_DGRAM, IPPROTO_TCP],
+                [AF_INET, SOCK_SEQPACKET, IPPROTO_SCTP],
+                [AF_VSOCK, SOCK_STREAM, 0],
+                [AF_PACKET, SOCK_RAW, 0],
+                [AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER],
+                [AF_NETLINK, SOCK_RAW, IPPROTO_UDP],
+            ] {
+                assert_eq!(socket(args), KILL, "socket{args:?} must be denied");
+            }
+            assert_eq!(
+                verdict(&program, AUDIT_ARCH_NATIVE, nr(libc::SYS_connect), [0; 3]),
+                ALLOW,
+                "the rule must only affect socket()"
+            );
+            assert_eq!(
+                verdict(&program, AUDIT_ARCH_NATIVE, nr(libc::SYS_bpf), [0; 3]),
+                KILL,
+                "the lists still apply"
+            );
         }
-        for args in [
-            [AF_INET, SOCK_DGRAM, IPPROTO_ICMP],
-            [AF_INET, SOCK_RAW, 253],
-            [AF_INET6, SOCK_RAW, IPPROTO_TCP],
-            [AF_INET, SOCK_STREAM, IPPROTO_SCTP],
-            [AF_INET, SOCK_STREAM, IPPROTO_UDP],
-            [AF_INET, SOCK_DGRAM, IPPROTO_TCP],
-            [AF_INET, SOCK_SEQPACKET, IPPROTO_SCTP],
-            [AF_VSOCK, SOCK_STREAM, 0],
-            [AF_PACKET, SOCK_RAW, 0],
-            [AF_NETLINK, SOCK_RAW, 0],
-        ] {
-            assert_eq!(socket(args), KILL, "socket{args:?} must be denied");
-        }
-        assert_eq!(
-            verdict(&program, AUDIT_ARCH_NATIVE, nr(libc::SYS_connect), [0; 3]),
-            ALLOW,
-            "the rule must only affect socket()"
-        );
     }
 
     #[test]
@@ -892,6 +926,10 @@ mod tests {
             );
             assert_eq!(try_socket(libc::AF_INET, libc::SOCK_STREAM, 0), None);
             assert_eq!(try_socket(libc::AF_UNIX, libc::SOCK_STREAM, 0), None);
+            assert_eq!(
+                try_socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE),
+                None
+            );
             std::os::unix::net::UnixStream::pair().unwrap();
         });
     }

@@ -135,8 +135,8 @@ own. All others are dropped.
 
 Seccomp fails these calls with `EPERM`: `ptrace` and other access to foreign
 processes, kernel keyrings, `bpf`, `io_uring`, and any socket other than Unix,
-TCP and UDP. That includes netlink, which some programs use to list network
-interfaces.
+TCP and UDP. The one exception is route netlink, which programs use to list
+network interfaces; changing them takes a capability the step doesn't have.
 
 The proxies only serve the user that runs hasp; other users on the machine get a
 403. Processes of the same user are not turned away, even outside the sandbox:
