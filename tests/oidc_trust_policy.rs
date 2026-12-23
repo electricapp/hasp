@@ -398,6 +398,42 @@ jobs:
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+#[test]
+fn unusable_trust_policy_fails_the_scan() {
+    let repo = make_git_repo("oidc_unusable");
+    write_workflow(&repo, "ci.yml", "on: push\npermissions: {}\njobs: {}\n");
+    std::fs::write(repo.join("other.json"), r#"{"Statement": []}"#).unwrap();
+    for (entry, problem) in [
+        (
+            "aws:other.json",
+            "no aws trust statement for github actions",
+        ),
+        (
+            "gcp:other.json",
+            "no gcp trust statement for github actions",
+        ),
+        ("aws:missing.json", "cannot resolve oidc policy path"),
+        ("awz:other.json", "unknown oidc provider"),
+    ] {
+        let o = run(
+            &repo,
+            &[
+                "--allow-unsandboxed",
+                "--no-verify",
+                "--no-policy",
+                "--json",
+                "--oidc-policy",
+                entry,
+            ],
+        );
+        let out = stdout(&o).to_lowercase();
+        assert_eq!(o.status.code(), Some(1), "{entry}: {out}");
+        assert!(out.contains("could not be audited"), "{entry}: {out}");
+        assert!(out.contains(problem), "{entry}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
 /// Symlink escape: a policy file inside the repo points outside it. Canonicalize
 /// must follow the symlink, detect the escape, and skip.
 #[test]

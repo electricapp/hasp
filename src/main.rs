@@ -493,14 +493,6 @@ fn check_policy_drift(diff_base: &str, current: &policy::Policy, workflow_dir: &
     eprintln!();
 }
 
-fn load_oidc_acceptances(
-    args: &cli::Args,
-    policy: &policy::Policy,
-    workflow_dir: &Path,
-) -> Vec<oidc::OidcAcceptance> {
-    oidc::load_policy_acceptances(&args.oidc_policies, &policy.oidc_policies, workflow_dir)
-}
-
 fn apply_suppressions(policy: &policy::Policy, findings: &mut Vec<audit::AuditFinding>) -> usize {
     if !policy.has_suppressions() {
         return 0;
@@ -727,10 +719,14 @@ fn run_internal_scan(args: &cli::Args) -> Result<()> {
             &policy.trust_lists(),
         );
         if !policy.checks.oidc.is_off() && !args.no_oidc {
-            let acceptances = load_oidc_acceptances(args, &policy, &canonical_dir);
+            let trust_policies = oidc::load_trust_policies(
+                &args.oidc_policies,
+                &policy.oidc_policies,
+                &canonical_dir,
+            );
             audit::oidc::run(
                 &scan.workflow_docs,
-                &acceptances,
+                &trust_policies,
                 &mut findings,
                 policy.checks.oidc,
             );

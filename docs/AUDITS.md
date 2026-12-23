@@ -61,13 +61,23 @@
 Pass trust policies alongside workflows (CLI flag `--oidc-policy aws:./trust.json`
 or `.hasp.yml` `oidc:` section) and hasp audits the whole handshake:
 
-- Trust policy accepts a wildcard repository pattern but the workflows
-  only mint OIDC tokens from a specific repo — HIGH
-- Trust policy accepts PR refs (`refs/pull/*`) but no PR-triggered
-  workflow declares `id-token: write` — HIGH (dead entry / latent exploit)
-- Trust policy has no `aud` pin — MED
-- Trust policy accepts environment wildcards while workflows declare
-  specific environments — MED
+- Trust policy accepts tokens from any GitHub repository, or from repositories
+  it does not name (a wildcard or an owner-wide condition) — HIGH
+- Trust policy accepts pull-request tokens, whether or not a PR-triggered
+  workflow declares `id-token: write` — HIGH (latent exploit)
+- Trust policy accepts branches or tags that no OIDC-minting workflow runs on
+  — HIGH
+- Trust policy does not pin `aud` — MED
+- Trust policy accepts environments it does not name, while workflows declare
+  specific environments or none — MED
+- Trust policy has a condition hasp cannot evaluate, or a configured file could
+  not be audited — MED
+- A workflow mints OIDC tokens for something other than Sigstore and no trust
+  policy is configured — MED (always a warning)
+
+hasp evaluates the conditions, including AWS `Deny` statements and the CEL
+operators `==`, `!=`, `in`, `&&`, `||`, `!` and `startsWith`, against sample
+tokens.
 
 Supports AWS IAM trust policies, GCP Workload Identity Federation, and
 Azure federated credentials.

@@ -4,5 +4,5 @@
     "issuerUri": "https://token.actions.githubusercontent.com",
     "allowedAudiences": ["https://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/gh"]
   },
-  "attributeCondition": "assertion.repository=='*'"
+  "attributeCondition": "assertion.repository.startsWith('my-org/')"
 }

@@ -1,4 +1,4 @@
-//! Azure federated identity credential parser.
+//! Azure federated identity credential evaluation.
 //!
 //! Shape:
 //! ```json
@@ -10,170 +10,272 @@
 //! }
 //! ```
 //!
-//! Some tenants return an array under `value:` -- we handle either top-level
-//! shape. A single `subject` is exact (no wildcards) -- Azure does not support
-//! glob patterns the way AWS `StringLike` does -- but we still model it as a
-//! `SubPattern` so the breadth-check code is uniform.
+//! Also accepted: a list of these, the Graph API's `{"value": [...]}`, and the
+//! resource manager's `properties` wrapper. A flexible credential has a
+//! `claimsMatchingExpression` instead of a `subject`, for example
+//! `claims['sub'] matches 'repo:my-org/*' and claims['environment'] eq 'prod'`.
 
-use crate::error::Result;
-use std::path::Path;
+use super::identity::{Claim, Hints, Token, Verdict, has_wildcard, wildcard_match};
+use super::{field, is_github_issuer, one_or_many, strings};
 use yaml_rust2::Yaml;
 
-use super::{OidcAcceptance, OidcProvider, SubPattern, is_github_issuer};
+#[derive(Debug)]
+pub(super) struct Credential {
+    /// Empty if the credential names none, so any audience is accepted.
+    audiences: Vec<String>,
+    /// All must hold.
+    comparisons: Vec<Comparison>,
+}
 
-#[allow(clippy::unnecessary_wraps)] // uniform signature with aws/gcp
-pub(crate) fn parse(doc: &Yaml, path: &Path) -> Result<Vec<OidcAcceptance>> {
-    let entries = collect_entries(doc);
-    let mut acceptances = Vec::new();
+#[derive(Debug)]
+enum Comparison {
+    Claim {
+        name: String,
+        value: String,
+        wildcards: bool,
+        text: String,
+    },
+    Unsupported(String),
+}
 
-    for (idx, entry) in entries.iter().enumerate() {
-        let Some(map) = entry.as_hash() else { continue };
+pub(super) fn parse(doc: &Yaml) -> Vec<(String, Credential)> {
+    let entries = one_or_many(field(doc, "value").unwrap_or(doc));
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            let entry = field(entry, "properties").unwrap_or(entry);
+            let issuer = field(entry, "issuer").and_then(Yaml::as_str)?;
+            if !is_github_issuer(issuer) {
+                return None;
+            }
+            Some((
+                format!("credential[{idx}]"),
+                Credential {
+                    audiences: field(entry, "audiences").map_or_default(strings),
+                    comparisons: comparisons(entry),
+                },
+            ))
+        })
+        .collect()
+}
 
-        let issuer = map
-            .get(&Yaml::String("issuer".to_string()))
-            .and_then(Yaml::as_str)
-            .unwrap_or("");
-        if !is_github_issuer(issuer) {
-            continue;
-        }
+/// What the credential requires of the token's claims.
+fn comparisons(entry: &Yaml) -> Vec<Comparison> {
+    if let Some(expression) = field(entry, "claimsMatchingExpression") {
+        let text = field(expression, "value")
+            .unwrap_or(expression)
+            .as_str()
+            .unwrap_or_default();
+        return parse_expression(text);
+    }
+    let Some(subject) = field(entry, "subject").and_then(Yaml::as_str) else {
+        return vec![Comparison::Unsupported(
+            "the credential, which has no subject".to_string(),
+        )];
+    };
+    vec![Comparison::Claim {
+        name: "sub".to_string(),
+        value: subject.to_string(),
+        // Azure compares a plain subject literally, so one with a `*` accepts
+        // nothing. Its author meant a wildcard; judge it as one.
+        wildcards: has_wildcard(subject),
+        text: subject.to_string(),
+    }]
+}
 
-        let subject = map
-            .get(&Yaml::String("subject".to_string()))
-            .and_then(Yaml::as_str)
-            .unwrap_or("");
-
-        let audiences = map
-            .get(&Yaml::String("audiences".to_string()))
-            .and_then(Yaml::as_vec)
-            .map_or_default(|vec| {
-                vec.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect::<Vec<_>>()
-            });
-
-        let sub_patterns = if let Some(sp) = SubPattern::parse(subject) {
-            vec![sp]
-        } else {
-            continue;
+/// `claims['x'] eq 'y'` and `claims['x'] matches 'y*'`, joined by `and`.
+fn parse_expression(expression: &str) -> Vec<Comparison> {
+    let mut comparisons = Vec::new();
+    let mut rest = expression.trim();
+    loop {
+        let Some((comparison, after)) = parse_comparison(rest) else {
+            comparisons.push(Comparison::Unsupported(format!(
+                "the expression `{expression}`"
+            )));
+            return comparisons;
         };
-
-        acceptances.push(OidcAcceptance {
-            provider: OidcProvider::Azure,
-            file: path.to_path_buf(),
-            sub_patterns,
-            audiences,
-            location: format!("credential[{idx}]"),
-        });
-    }
-
-    Ok(acceptances)
-}
-
-fn collect_entries(doc: &Yaml) -> Vec<Yaml> {
-    // Array of credentials at top level, or { "value": [...] } Graph API shape.
-    if let Some(arr) = doc.as_vec() {
-        return arr.clone();
-    }
-    if let Some(map) = doc.as_hash() {
-        if let Some(arr) = map
-            .get(&Yaml::String("value".to_string()))
-            .and_then(Yaml::as_vec)
-        {
-            return arr.clone();
+        comparisons.push(comparison);
+        let after = after.trim_start();
+        if after.is_empty() {
+            return comparisons;
         }
-        return vec![doc.clone()];
+        rest = after.strip_prefix("and ").unwrap_or_default();
     }
-    Vec::new()
 }
 
-// ─── Tests ──────────────────────────────────────────────────────────────────
+/// One comparison and the text after it.
+fn parse_comparison(text: &str) -> Option<(Comparison, &str)> {
+    let text = text.trim_start();
+    let (name, after) = text.strip_prefix("claims['")?.split_once("']")?;
+    let (operator, after) = after.trim_start().split_once(' ')?;
+    let wildcards = match operator {
+        "eq" => false,
+        "matches" => true,
+        _ => return None,
+    };
+    let (value, after) = after.trim_start().strip_prefix('\'')?.split_once('\'')?;
+    let comparison = Comparison::Claim {
+        name: name.to_string(),
+        value: value.to_string(),
+        wildcards,
+        text: format!("`{}`", text[..text.len() - after.len()].trim_end()),
+    };
+    Some((comparison, after))
+}
+
+impl Credential {
+    pub(super) fn accepts(&self, token: &Token) -> Verdict<'_> {
+        let audience = self.audiences.is_empty()
+            || match token.claim("aud") {
+                Claim::Text(aud) => self
+                    .audiences
+                    .iter()
+                    .any(|allowed| aud.matches(|aud| aud == allowed)),
+                Claim::PinnedId | Claim::Missing | Claim::Unpredictable => false,
+            };
+        self.comparisons
+            .iter()
+            .fold(audience.into(), |verdict: Verdict<'_>, comparison| {
+                verdict.and(comparison.holds(token))
+            })
+    }
+
+    /// Adds the values the credential mentions and returns how many there are.
+    pub(super) fn hints(&self, hints: &mut Hints) -> usize {
+        for audience in &self.audiences {
+            hints.add("aud", audience);
+        }
+        for comparison in &self.comparisons {
+            if let Comparison::Claim { name, value, .. } = comparison {
+                hints.add(name, value);
+            }
+        }
+        self.audiences.len() + self.comparisons.len()
+    }
+
+    /// The claims and patterns through which the credential accepts more than
+    /// it names.
+    pub(super) fn open_patterns(&self) -> Vec<(&str, String)> {
+        self.comparisons
+            .iter()
+            .filter_map(|comparison| match comparison {
+                Comparison::Claim {
+                    name,
+                    value,
+                    wildcards: true,
+                    ..
+                } if has_wildcard(value) => Some((name.as_str(), value.clone())),
+                Comparison::Claim { .. } | Comparison::Unsupported(_) => None,
+            })
+            .collect()
+    }
+}
+
+impl Comparison {
+    fn holds(&self, token: &Token) -> Verdict<'_> {
+        match self {
+            Self::Unsupported(text) => Verdict::Unknown(text),
+            Self::Claim {
+                name,
+                value,
+                wildcards,
+                text,
+            } => match token.claim(name) {
+                Claim::Text(claim) => claim
+                    .matches(|claim| {
+                        if *wildcards {
+                            wildcard_match(value, claim)
+                        } else {
+                            value == claim
+                        }
+                    })
+                    .into(),
+                Claim::PinnedId => Verdict::Yes,
+                Claim::Missing => Verdict::No,
+                Claim::Unpredictable => Verdict::Unknown(text),
+            },
+        }
+    }
+}
+
+// ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    use yaml_rust2::YamlLoader;
+    use super::super::OidcProvider;
+    use super::super::tests::{WHOLE_REPO, lets_in};
 
-    fn parse_text(src: &str) -> Vec<OidcAcceptance> {
-        let doc = YamlLoader::load_from_str(src).unwrap().remove(0);
-        parse(&doc, &PathBuf::from("azure.json")).unwrap()
+    const ISSUER: &str = r#""issuer": "https://token.actions.githubusercontent.com""#;
+    const AUD: &str = r#""audiences": ["api://AzureADTokenExchange"]"#;
+
+    fn credential(fields: &str) -> Option<Vec<String>> {
+        lets_in(OidcProvider::Azure, &format!("{{{ISSUER}, {fields}}}"))
     }
 
     #[test]
-    fn extracts_single_credential() {
-        let acceptances = parse_text(
-            r#"{
-              "issuer": "https://token.actions.githubusercontent.com",
-              "subject": "repo:my-org/my-repo:environment:production",
-              "audiences": ["api://AzureADTokenExchange"]
-            }"#,
-        );
-        assert_eq!(acceptances.len(), 1);
-        assert_eq!(acceptances[0].sub_patterns[0].repo.raw, "my-org/my-repo");
+    fn literal_subject_is_a_pin_in_every_wrapper() {
+        let body = format!(r#"{{{ISSUER}, {AUD}, "subject": "repo:o/r:environment:prod"}}"#);
+        for text in [
+            body.clone(),
+            format!("[{body}]"),
+            format!(r#"{{"value": [{body}]}}"#),
+            format!(r#"[{{"name": "x", "properties": {body}}}]"#),
+        ] {
+            assert_eq!(
+                lets_in(OidcProvider::Azure, &text),
+                Some(Vec::new()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_audience_and_wildcard_subject_are_open() {
+        let found = credential(r#""subject": "repo:my-org/*:ref:refs/heads/main""#);
         assert_eq!(
-            acceptances[0].sub_patterns[0].kind,
-            super::super::SubKind::Environment
+            found.expect("a credential"),
+            ["any audience", "other repos"]
         );
     }
 
     #[test]
-    fn extracts_graph_api_array() {
-        let acceptances = parse_text(
-            r#"{
-              "value": [
-                {
-                  "issuer": "https://token.actions.githubusercontent.com",
-                  "subject": "repo:a/b:ref:refs/heads/main",
-                  "audiences": ["api://AzureADTokenExchange"]
-                },
-                {
-                  "issuer": "https://token.actions.githubusercontent.com",
-                  "subject": "repo:a/c:environment:prod",
-                  "audiences": ["api://AzureADTokenExchange"]
-                }
-              ]
-            }"#,
-        );
-        assert_eq!(acceptances.len(), 2);
+    fn flexible_expression_is_evaluated() {
+        for (expression, expected) in [
+            (
+                "claims['sub'] matches 'repo:my-org/*:ref:refs/heads/main'",
+                vec!["other repos"],
+            ),
+            ("claims['sub'] matches 'repo:o/r:*'", WHOLE_REPO.to_vec()),
+            ("claims['sub'] eq 'repo:o/r:ref:refs/heads/main'", vec![]),
+            (
+                "claims['sub'] matches 'repo:o/*' and claims['sub'] matches '*:pull_request'",
+                vec!["other repos", "pull requests"],
+            ),
+            (
+                "claims['sub'] matches 'repo:o/r:ref:refs/heads/main' and \
+                 claims['job_workflow_ref'] matches 'o/shared/*'",
+                vec!["?"],
+            ),
+            ("claims['sub'] startswith 'repo:o/'", vec!["?"]),
+        ] {
+            let found = credential(&format!(
+                r#"{AUD}, "subject": null, "claimsMatchingExpression":
+                   {{"value": "{expression}", "languageVersion": 1}}"#
+            ));
+            assert_eq!(found.expect("a credential"), expected, "{expression}");
+        }
     }
 
     #[test]
-    fn skips_non_github_issuer() {
-        let acceptances = parse_text(
-            r#"{
-              "issuer": "https://token.actions.gitlab.com",
-              "subject": "project:a",
-              "audiences": ["aud"]
-            }"#,
-        );
-        assert!(acceptances.is_empty());
+    fn credential_without_a_subject_is_reported() {
+        assert_eq!(credential(AUD).expect("a credential"), ["?"]);
     }
 
     #[test]
-    fn rejects_lookalike_issuer_subdomain() {
-        let acceptances = parse_text(
-            r#"{
-              "issuer": "https://token.actions.githubusercontent.com.attacker.com",
-              "subject": "repo:my-org/my-repo:environment:prod",
-              "audiences": ["api://AzureADTokenExchange"]
-            }"#,
-        );
-        assert!(
-            acceptances.is_empty(),
-            "look-alike host must not be treated as GitHub: {acceptances:?}"
-        );
-    }
-
-    #[test]
-    fn rejects_evil_subdomain_prefix() {
-        let acceptances = parse_text(
-            r#"{
-              "issuer": "https://evil.token.actions.githubusercontent.com",
-              "subject": "repo:my-org/my-repo:environment:prod",
-              "audiences": ["api://AzureADTokenExchange"]
-            }"#,
-        );
-        assert!(acceptances.is_empty());
+    fn other_issuers_are_skipped() {
+        let text =
+            r#"{"issuer": "https://gitlab.com", "subject": "project:a", "audiences": ["a"]}"#;
+        assert_eq!(lets_in(OidcProvider::Azure, text), None);
     }
 }
