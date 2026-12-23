@@ -89,3 +89,71 @@ fn diff_reports_an_action_that_loses_its_pin() {
     let back = run(&repo, &["diff", "HEAD", "--allow-unsandboxed"]);
     assert_eq!(back.status.code(), Some(0), "nothing changed since HEAD");
 }
+
+#[test]
+fn diff_reports_a_policy_weakened_together_with_a_new_problem() {
+    let repo = make_git_repo("diff_policy");
+    let clean = "on: issue_comment\npermissions: {}\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo hi\n";
+    write_workflow(&repo, "a.yml", clean);
+    commit_all(&repo, "clean");
+    write_workflow(
+        &repo,
+        "a.yml",
+        &clean.replace("echo hi", "echo ${{ github.event.comment.body }}"),
+    );
+    let policy = repo.join(".hasp.yml");
+    std::fs::write(&policy, "version: 1\nchecks: {expression-injection: off}\n").unwrap();
+    commit_all(&repo, "sneaky");
+    let diff = || run(&repo, &["diff", "HEAD~1", "--allow-unsandboxed"]);
+    let o = diff();
+    let out = stdout(&o);
+    assert!(
+        out.contains("Policy weakened: `expression-injection`"),
+        "{out}"
+    );
+    assert_eq!(o.status.code(), Some(1), "{out}");
+
+    // A reviewed exception is respected, as in the main scan, but is still a
+    // change to the policy.
+    std::fs::write(
+        &policy,
+        "version: 1\nignore:\n  - {check: expression-injection, match: '*', file: a.yml, reason: reviewed}\n",
+    )
+    .unwrap();
+    commit_all(&repo, "exception");
+    let out = stdout(&run(&repo, &["diff", "HEAD~2", "--allow-unsandboxed"]));
+    assert!(!out.contains("Script injection"), "{out}");
+    assert!(out.contains("Policy weakened: new suppression"), "{out}");
+}
+
+#[test]
+fn diff_does_not_repeat_an_unchanged_trust_policy_problem() {
+    let repo = make_git_repo("diff_trust");
+    write_workflow(
+        &repo,
+        "a.yml",
+        "on: push\npermissions: {}\njobs:\n  a:\n    permissions: {id-token: write}\n    runs-on: x\n    steps:\n      - run: echo hi\n",
+    );
+    std::fs::write(
+        repo.join(".hasp.yml"),
+        "version: 1\noidc:\n  - {provider: aws, path: infra/trust.json}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join("infra")).unwrap();
+    std::fs::write(
+        repo.join("infra/trust.json"),
+        r#"{"Statement":[{"Effect":"Allow","Principal":{"Federated":"arn:aws:iam::1:oidc-provider/token.actions.githubusercontent.com"},"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringLike":{"token.actions.githubusercontent.com:sub":"repo:*"}}}]}"#,
+    )
+    .unwrap();
+    commit_all(&repo, "base");
+    std::fs::write(repo.join("README"), "unrelated").unwrap();
+    commit_all(&repo, "unrelated");
+    let o = run(&repo, &["diff", "HEAD~1", "--allow-unsandboxed"]);
+    let out = stdout(&o);
+    assert!(out.contains("no changes in audit findings"), "{out}");
+    assert!(
+        !out.contains("unchanged: 0"),
+        "the problem must be seen:\n{out}"
+    );
+    assert_eq!(o.status.code(), Some(0), "{out}");
+}

@@ -1,6 +1,6 @@
 use crate::audit::{AuditFinding, Check, Severity, TrustLists};
 use crate::error::{Context, Error, Result, bail};
-use crate::policy::{CheckLevel, ProvenanceCheckConfig};
+use crate::policy::{CheckLevel, ProvenanceCheckConfig, ResolvedPolicy};
 use crate::scanner::RefKind;
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,13 +27,17 @@ struct Needs {
 }
 
 impl Needs {
-    const fn of(config: &ProvenanceCheckConfig, trusted_owner: bool, has_version: bool) -> Self {
+    const fn of(policy: &ResolvedPolicy, trusted_owner: bool, has_version: bool) -> Self {
+        let config = &policy.checks.provenance;
         let tag_date = !config.tag_age_gap.is_off() && has_version;
         Self {
             repo: !trusted_owner
                 && (!config.recent_repo.is_off() || !config.repo_reputation.is_off()),
             reachability: !config.reachability.is_off(),
-            signals: tag_date || !config.signatures.is_off() || !config.fresh_commit.is_off(),
+            signals: tag_date
+                || !config.signatures.is_off()
+                || !config.fresh_commit.is_off()
+                || !policy.min_age_level.is_off(),
             tag_date,
             slsa: !config.slsa_attestation.is_off(),
         }
@@ -160,7 +164,7 @@ fn check_provenance_with_api_at(
         );
         let version = version_label_for_result(result);
         let needs = Needs::of(
-            &resolved.checks.provenance,
+            &resolved,
             trust.is_trusted_owner(&action_ref.owner),
             version.is_some(),
         );
@@ -204,12 +208,7 @@ fn check_provenance_with_api_at(
         subject.check_repository(&evidence.repo, &mut repo_reported);
         subject.check_reachability(&evidence.reachability);
         subject.check_signature(&evidence.signals);
-        subject.check_commit_age(
-            &evidence.signals,
-            resolved.min_sha_age_seconds,
-            resolved.security_action_min_sha_age_seconds,
-            &trust,
-        );
+        subject.check_commit_age(&evidence.signals, &resolved, &trust);
         subject.check_tag_age_gap(&evidence.signals, &evidence.tag_date);
         subject.check_slsa(&evidence.slsa);
     }
@@ -443,33 +442,37 @@ impl Subject<'_> {
     fn check_commit_age(
         &mut self,
         signals: &Fact<CommitSignals>,
-        min_sha_age_seconds: Option<i64>,
-        security_action_min_sha_age_seconds: Option<i64>,
+        policy: &ResolvedPolicy,
         trust: &TrustLists,
     ) {
-        let level = self.config.fresh_commit;
         let action_ref = &self.result.action_ref;
-        let base = min_sha_age_seconds.unwrap_or(0);
+        let base = policy.min_sha_age_seconds.unwrap_or(0);
         let privileged = if trust.is_privileged_action(
             &action_ref.owner,
             &action_ref.repo,
             action_ref.path.as_deref(),
         ) {
-            security_action_min_sha_age_seconds.unwrap_or(0)
+            policy.security_action_min_sha_age_seconds.unwrap_or(0)
         } else {
             0
         };
         let required = base.max(privileged);
-        if level.is_off() || (required <= 0 && self.trusted_owner) {
+        let min_age = (required > 0 && !policy.min_age_level.is_off()).then_some(required);
+        let fresh_level = self.config.fresh_commit;
+        let checks_fresh = !self.trusted_owner && !fresh_level.is_off();
+        if min_age.is_none() && !checks_fresh {
             return;
         }
 
         let (target, short_sha) = (self.target.clone(), self.short_sha);
         let age = match commit_seconds(signals) {
             Ok(committed) => age_since(self.now_seconds, committed),
-            Err(reason) => return self.unchecked(Check::FreshCommit, level, &reason),
+            Err(reason) => {
+                let level = min_age.map_or(fresh_level, |_| policy.min_age_level);
+                return self.unchecked(Check::FreshCommit, level, &reason);
+            }
         };
-        if age < required {
+        if min_age.is_some_and(|required| age < required) {
             let by_privilege = privileged >= base && age < privileged;
             let (severity, policy_label) = if by_privilege {
                 (Severity::Critical, "privileged action cooling-off policy")
@@ -478,7 +481,7 @@ impl Subject<'_> {
             };
             self.report(
                 Check::FreshCommit,
-                level,
+                policy.min_age_level,
                 severity,
                 format!("Pinned commit {short_sha} in {target} is newer than policy"),
                 format!(
@@ -489,10 +492,10 @@ impl Subject<'_> {
                     format_age(required)
                 ),
             );
-        } else if !self.trusted_owner && age <= 7 * DAY {
+        } else if checks_fresh && age <= 7 * DAY {
             self.report(
                 Check::FreshCommit,
-                level,
+                fresh_level,
                 Severity::Medium,
                 format!("Very fresh commit {short_sha} in {target}"),
                 format!(
@@ -1165,6 +1168,25 @@ mod tests {
         assert!(findings.iter().any(|finding| {
             finding.severity == Severity::Critical && finding.title.contains("newer than policy")
         }));
+    }
+
+    #[test]
+    fn an_age_flag_is_a_requirement_but_the_general_freshness_hint_is_not() {
+        let mut policy = Policy::default();
+        policy.merge_cli(&crate::cli::Args {
+            min_sha_age_seconds: Some(2 * DAY),
+            ..crate::cli::Args::default()
+        });
+        let fresh = |date: &str| -> Vec<(bool, bool)> {
+            check(&committed(date), &[verified("acme/tool", None)], &policy)
+                .iter()
+                .filter(|f| f.check == Check::FreshCommit)
+                .map(|f| (f.title.contains("newer than policy"), f.is_warning))
+                .collect()
+        };
+        assert_eq!(fresh("2026-03-25T12:00:00Z"), [(true, false)], "12h old");
+        assert_eq!(fresh("2026-03-21T00:00:00Z"), [(false, true)], "5d old");
+        assert_eq!(fresh("2026-01-01T00:00:00Z"), [], "old enough");
     }
 
     #[test]

@@ -248,6 +248,9 @@ pub(crate) struct ResolvedPolicy {
     pub(crate) pin: PinPolicy,
     pub(crate) min_sha_age_seconds: Option<i64>,
     pub(crate) security_action_min_sha_age_seconds: Option<i64>,
+    /// Level for commits younger than those ages. An age given on the command
+    /// line is a requirement, even where the rest of `fresh-commit` only warns.
+    pub(crate) min_age_level: CheckLevel,
     pub(crate) checks: CheckConfig,
 }
 
@@ -270,13 +273,8 @@ struct CliFloor {
 }
 
 impl CliFloor {
-    /// True if the command line pins `check` to deny. An explicit age flag pins
-    /// `fresh-commit`, the check that reports commits younger than that age.
-    const fn denies(self, check: Check) -> bool {
-        self.paranoid
-            || (matches!(check, Check::FreshCommit)
-                && (self.min_sha_age_seconds.is_some()
-                    || self.security_action_min_sha_age_seconds.is_some()))
+    const fn sets_min_age(self) -> bool {
+        self.min_sha_age_seconds.is_some() || self.security_action_min_sha_age_seconds.is_some()
     }
 }
 
@@ -390,11 +388,19 @@ impl Policy {
             pin: self.pin,
             min_sha_age_seconds: self.min_sha_age_seconds,
             security_action_min_sha_age_seconds: self.security_action_min_sha_age_seconds,
+            min_age_level: CheckLevel::Deny,
             checks: self.checks.clone(),
         };
-        let Some(rule) = rule else {
-            return resolved;
-        };
+        if let Some(rule) = rule {
+            self.apply_rule(rule, &mut resolved);
+        }
+        if !self.cli.paranoid && !self.cli.sets_min_age() {
+            resolved.min_age_level = resolved.checks.level(Check::FreshCommit);
+        }
+        resolved
+    }
+
+    fn apply_rule(&self, rule: &ActionOverride, resolved: &mut ResolvedPolicy) {
         let (pin_floor, age_floor) = if self.cli.paranoid {
             (self.pin, self.min_sha_age_seconds)
         } else {
@@ -410,12 +416,11 @@ impl Policy {
         if rule.min_sha_age.is_some() {
             resolved.min_sha_age_seconds = rule.min_sha_age.max(age_floor);
         }
-        for (check, level) in &rule.checks {
-            if !self.cli.denies(*check) {
+        if !self.cli.paranoid {
+            for (check, level) in &rule.checks {
                 resolved.checks.set(*check, *level);
             }
         }
-        resolved
     }
 
     /// The levels to run the audits at: the global ones, plus every check that
@@ -448,7 +453,8 @@ impl Policy {
 
     /// Returns false if the finding's check is off for its action.
     fn apply_action_level(&self, finding: &mut AuditFinding) -> bool {
-        if self.cli.denies(finding.check) {
+        // `min_age_level` has already settled the level of an age finding.
+        if self.cli.paranoid || (finding.check == Check::FreshCommit && self.cli.sets_min_age()) {
             return true;
         }
         let rule_level = finding
@@ -541,12 +547,10 @@ impl Policy {
         if cli.strict {
             self.pin = PinPolicy::Deny;
         }
-        for check in Check::ALL {
-            if cli.denies(*check) {
+        if cli.paranoid {
+            for check in Check::ALL {
                 self.checks.set(*check, CheckLevel::Deny);
             }
-        }
-        if cli.paranoid {
             self.min_sha_age_seconds.get_or_insert(48 * 60 * 60);
             self.security_action_min_sha_age_seconds
                 .get_or_insert(30 * 24 * 60 * 60);
@@ -1066,7 +1070,7 @@ actions:
             ..crate::cli::Args::default()
         });
         assert_eq!(aged.min_sha_age_seconds, Some(3600));
-        assert_eq!(aged.checks.provenance.fresh_commit, CheckLevel::Deny);
+        assert_eq!(aged.min_age_level, CheckLevel::Deny);
         assert_eq!(aged.checks.provenance.reachability, CheckLevel::Off);
 
         let strict = resolve(crate::cli::Args {
@@ -1090,7 +1094,9 @@ actions:
             let (policy, _) = Policy::resolve(&args(no_policy), &root).expect("resolve");
             assert_eq!(policy.min_sha_age_seconds, Some(7));
             assert_eq!(policy.security_action_min_sha_age_seconds, Some(9));
-            assert_eq!(policy.checks.provenance.fresh_commit, CheckLevel::Deny);
+            let resolved = policy.resolve_for_action("o", "r", None);
+            assert_eq!(resolved.min_age_level, CheckLevel::Deny);
+            assert_eq!(resolved.checks.provenance.fresh_commit, CheckLevel::Warn);
         };
         check(true);
         check(false);

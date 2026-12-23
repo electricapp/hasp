@@ -16,8 +16,8 @@ use crate::error::{Context, Result, bail};
 use crate::git_util;
 use crate::ipc::ScanPayload;
 use crate::jsonout::quote;
-use crate::output::{md_code, md_code_cell, md_fenced, say};
-use crate::policy::{PinPolicy, Policy};
+use crate::output::{line, md_code, md_code_cell, md_fenced, say};
+use crate::policy::{self, PinPolicy, Policy};
 use crate::scanner::RefKind;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -143,7 +143,8 @@ pub(crate) fn run(args: &crate::cli::Args) -> Result<()> {
     let exe = std::env::current_exe().context("Cannot resolve current executable path")?;
 
     // HEAD scan in a sandboxed --internal-scan subprocess.
-    let head_entries = scan_entries(&exe, &canonical_dir, &repo_root, args)?;
+    let mut head_entries = scan_entries(&exe, &canonical_dir, &repo_root, args)?;
+    head_entries.extend(weakened_policy_entries(&base, &canonical_dir, args)?);
 
     // Base scan in a second sandboxed subprocess against the temp worktree.
     install_signal_cleanup_once();
@@ -186,8 +187,17 @@ fn scan_entries(
     repo_root: &Path,
     args: &crate::cli::Args,
 ) -> Result<Vec<Entry>> {
-    let payload = run_internal_scan(exe, dir, args)?;
+    let mut payload = run_internal_scan(exe, dir, args)?;
     let (policy, _) = Policy::resolve(args, dir)?;
+    // The scan reports paths under the canonical root.
+    let canonical_root = repo_root
+        .canonicalize()
+        .context("Cannot resolve repo root")?;
+    let suppressed =
+        policy.apply_to_findings(&mut payload.audit_findings, &canonical_root, args.paranoid);
+    for note in &suppressed.notes {
+        eprintln!("hasp diff: {}", line(note));
+    }
     let mut entries = entries_from(payload, &policy);
     // The scan root first: it is inside the repository root. Trust-policy
     // files usually live outside it.
@@ -195,6 +205,27 @@ fn scan_entries(
         strip_root(&mut entries, root);
     }
     Ok(entries)
+}
+
+/// What the head policy allows that the base policy did not. Without this, a
+/// change could add a problem and switch off its check in one go.
+fn weakened_policy_entries(base: &str, dir: &Path, args: &crate::cli::Args) -> Result<Vec<Entry>> {
+    let (current, path) = Policy::resolve(args, dir)?;
+    let file = path.unwrap_or_else(|| PathBuf::from(".hasp.yml"));
+    let drifts = policy::drift_since(base, dir, &current)
+        .context("Cannot check whether the policy was weakened")?;
+    Ok(drifts
+        .into_iter()
+        .map(|drift| Entry {
+            file: PathBuf::from(file.file_name().unwrap_or(file.as_os_str())),
+            severity: Severity::High,
+            title: format!("Policy weakened: {drift}"),
+            detail: "This change also relaxes the policy it is checked against. Review it as \
+                     carefully as the workflows."
+                .to_string(),
+            is_warning: false,
+        })
+        .collect())
 }
 
 fn entries_from(payload: ScanPayload, policy: &Policy) -> Vec<Entry> {

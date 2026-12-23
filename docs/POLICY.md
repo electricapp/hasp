@@ -109,8 +109,8 @@ go below:
 
 - `--strict` forces `pin: deny`, for every action.
 - `--min-sha-age` and `--security-action-min-sha-age` raise the global and
-  per-action ages to at least the given value, and force `fresh-commit: deny`
-  so that a commit that is too young fails the run.
+  per-action ages to at least the given value, and a commit younger than that
+  fails the run even where `fresh-commit` is `warn` or `off`.
 - `--paranoid` forces every check to `deny`. Per-action overrides cannot lower
   a check, an age, or `pin`. Suppressions that are broad are refused, and their
   findings stay in the report. Other suppressions still apply; hasp prints each
